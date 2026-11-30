@@ -1,0 +1,15 @@
+# Antigravity ignore patterns
+.git/
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+*.webm
+*.mp4
+*.png

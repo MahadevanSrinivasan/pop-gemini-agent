@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pop-gemini-agent"
+version = "0.1.0"
+description = "Abseil Python controller for live SDLPoP gameplay on Raspberry Pi"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Mahadevan Srinivasan" },
+]
+dependencies = [
+    "absl-py>=2.0.0",
+    "google-genai>=3.2.0",
+    "pillow>=10.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+pop-agent = "pop_agent.cli:entry_point"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
