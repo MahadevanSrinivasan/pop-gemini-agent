@@ -65,7 +65,7 @@ class SimpleAgentTest(parameterized.TestCase):
     fog = SimpleFogMap()
     s1 = _state(
         room=1, col=4, row=0,
-        grid=["W.._......", "..........", "WW_WWWWWWW"],
+        grid=["W.._......", ".._.......", "WW_WWWWWWW"],
         links={"left": 0, "right": 2, "up": 0, "down": 6},
     )
     s2 = _state(
@@ -339,7 +339,7 @@ class SimpleAgentTest(parameterized.TestCase):
   def test_armed_bfs_prefers_guard_room_dead_end_avoided_and_wall_safe_standing_jump(self) -> None:
     fog = SimpleFogMap()
     fog.observe(_state(room=15, col=5, row=2, have_sword=1, grid=["P____P....", "P____PTT.P", "W.SXDP_WWW"], above_bottom_row="P____WWWWW", links={"left": 0, "right": 12, "up": 22, "down": 10}))
-    fog.observe(_state(room=12, col=3, row=0, have_sword=1, grid=[".LLB__.P.O", "P..W__WWWW", "WWWWs_WWWW"], links={"left": 15, "right": 3, "up": 0, "down": 0}, right_edge_col="..."))
+    fog.observe(_state(room=12, col=3, row=0, have_sword=1, grid=[".LLB__.P.O", "P..W__....", "WWWWs_WWWW"], links={"left": 15, "right": 3, "up": 0, "down": 0}, right_edge_col="..."))
     fog.observe(_state(room=3, col=1, row=1, have_sword=0, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 12, "right": 9, "up": 0, "down": 0}, guard={"room": 3, "row": 1, "col": 6, "x": 142, "alive": True, "hp": 3}))
     self.assertEqual(fog.recommended_exit_dir(_state(room=15, have_sword=1)), "RIGHT")  # goes to rm3 guard before rm10 down
 
@@ -606,9 +606,9 @@ class SimpleAgentTest(parameterized.TestCase):
   def test_persistent_map_memory_save_and_reload_resets_transient_state(self) -> None:
     fog = SimpleFogMap()
     fog.observe(_state(room=1, col=4, row=1, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"right": 2}))
-    fog.observe(_state(room=2, col=4, row=1, grid=["WWWWWWWWWW", "..........", "WWWWW_WWWW"], links={"left": 1, "right": 3, "down": 15}))
-    fog.observe(_state(room=15, col=2, row=2, have_sword=0, grid=["WWWWWWWWWW", "..........", "W.SDPP_WWW"], links={"up": 2}))
-    fog.observe(_state(room=15, col=2, row=2, have_sword=1, grid=["WWWWWWWWWW", "..........", "W.SDPP_WWW"], links={"up": 2}))
+    fog.observe(_state(room=2, col=4, row=1, grid=["WWWWWWWWWW", "....._....", "WWWWW_WWWW"], links={"left": 1, "right": 3, "down": 15}))
+    fog.observe(_state(room=15, col=2, row=2, have_sword=0, grid=["WWWW_WWWWW", "...._.....", "W.SDPP_WWW"], links={"up": 2}))
+    fog.observe(_state(room=15, col=2, row=2, have_sword=1, grid=["WWWW_WWWWW", "...._.....", "W.SDPP_WWW"], links={"up": 2}))
     fog.observe(_state(room=3, col=1, row=1, have_sword=1, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 2, "right": 9}, guard={"room": 3, "row": 1, "col": 5, "x": 128, "hp": 3, "alive": True}))
     fog.observe(_state(room=9, col=1, row=1, have_sword=1, grid=["WWWWWWWWWW", "..TEET....", "WWWWWWWWWW"], links={"left": 3}, gates=[{"row": 1, "col": 3, "tile_id": 16, "type": "exit_door", "is_open": True}]))
     fog.record_button_pressed(9, 0, 1, opened_gate=True)
@@ -626,8 +626,8 @@ class SimpleAgentTest(parameterized.TestCase):
       self.assertEqual(reloaded.noop_buttons, set())
       self.assertEqual(reloaded.visit_counts, {})
       self.assertFalse(reloaded.rooms[9]["exit_doors"][0][2])  # live exit gate starts closed
-      self.assertEqual(reloaded.recommended_exit_dir(_state(room=2, have_sword=0)), "DOWN")
-      self.assertEqual(reloaded.recommended_exit_dir(_state(room=2, have_sword=1)), "RIGHT")
+      self.assertEqual(reloaded.recommended_exit_dir(_state(room=2, row=1, have_sword=0)), "DOWN")
+      self.assertEqual(reloaded.recommended_exit_dir(_state(room=2, row=1, have_sword=1)), "RIGHT")
 
       # Missing memory file cold-starts blank.
       self.assertEqual(SimpleFogMap.load(Path(tmpdir) / "missing.json").rooms, {})
@@ -885,14 +885,15 @@ class SimpleAgentTest(parameterized.TestCase):
     self.assertEqual(available_goals(st_big), {"DRINK_POTION": "Drink potion r=1 c=2"})
     self.assertEqual(next_step(st_big, "DRINK_POTION"), ("drink_potion", {"col": 2}))
 
-    # 2. '+' (small red heal potion) produces DRINK_POTION only when hitp_curr < hitp_max.
+    # 2. '+' (small red heal potion) always prioritizes DRINK_POTION when reachable, even 2+ tiles away or at full HP.
     st_hurt = _state(room=6, col=5, row=2, hitp_curr=2, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
-    self.assertIn("DRINK_POTION", available_goals(st_hurt))
+    self.assertEqual(available_goals(st_hurt), {"DRINK_POTION": "Drink potion r=2 c=7"})
     self.assertEqual(next_step(st_hurt, "DRINK_POTION"), ("drink_potion", {"col": 7}))
     st_hurt_adj = _state(room=6, col=6, row=2, hitp_curr=2, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
     self.assertEqual(available_goals(st_hurt_adj), {"DRINK_POTION": "Drink potion r=2 c=7"})
-    st_full = _state(room=6, col=6, row=2, hitp_curr=4, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
-    self.assertNotIn("DRINK_POTION", available_goals(st_full))
+    st_full = _state(room=6, col=4, row=2, hitp_curr=4, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
+    self.assertEqual(available_goals(st_full), {"DRINK_POTION": "Drink potion r=2 c=7"})
+    self.assertEqual(next_step(st_full, "DRINK_POTION"), ("drink_potion", {"col": 7}))
 
     # 3. '-' (blue poison potion) and '~' are never offered as DRINK_POTION and remain walkable.
     st_poison = _state(room=13, col=8, row=1, hitp_curr=2, hitp_max=4, grid=[".P___tWWWW", "WW..-OP..P", "WWWWWWWWWW"], links={"left": 15, "right": 7})
@@ -966,6 +967,319 @@ class SimpleAgentTest(parameterized.TestCase):
       rec_inst.set_hud.assert_any_call("GO LEFT")
       fin_mock.assert_called_once()
       self.assertTrue(fin_mock.call_args.kwargs["cleared"])
+
+  def test_use_quicksave_room_entry_prefight_and_quickload(self) -> None:
+    s_rm1 = _state(room=1, col=2, row=1, level=2, have_sword=1, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 2})
+    s_rm2_guard = _state(
+        room=2,
+        col=7,
+        row=1,
+        level=2,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"],
+        guard={"room": 2, "col": 5, "row": 1, "x": 140, "y": 118, "alive": True, "hp": 3},
+    )
+    s_dead1 = _state(room=1, col=2, row=1, level=2, have_sword=1, alive=False)
+    s_dead2 = _state(room=2, col=6, row=1, level=2, have_sword=1, alive=False)
+    s_clear = _state(room=2, col=6, row=1, level=3, have_sword=1)
+
+    # 1. Default use_quicksave=False uses restart_level on death and never sends F6/F9.
+    br_no_qs = mock.MagicMock()
+    br_no_qs.get_state.side_effect = [s_rm1, s_dead1, s_clear]
+    br_no_qs.send_skill.return_value = {"status": "failed", "reason": "kid_died", "room_changed": False}
+    cl = mock.MagicMock()
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary_no = run_episode(br_no_qs, client=cl, max_steps=5)
+    self.assertTrue(summary_no["cleared"])
+    self.assertEqual(summary_no["deaths"], 1)
+    br_no_qs.send_macro.assert_any_call("restart_level")
+    qs_keys_no = [ev["key"] for c in br_no_qs.send_events.call_args_list for ev in c.args[0] if "key" in ev]
+    self.assertNotIn("F6", qs_keys_no)
+    self.assertNotIn("F9", qs_keys_no)
+
+    # 2. use_quicksave=True saves (F6) on room entry and pre-fight, quickloads (F9) on 1st death,
+    #    and falls back to restart_level if Kid dies twice in a row on the same quicksave.
+    br_qs = mock.MagicMock()
+    br_qs.get_state.side_effect = [s_rm2_guard, s_dead2, s_rm2_guard, s_dead2, s_clear]
+    br_qs.send_skill.return_value = {"status": "failed", "reason": "kid_died", "room_changed": False}
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary_qs = run_episode(br_qs, client=cl, max_steps=6, use_quicksave=True)
+    self.assertTrue(summary_qs["cleared"])
+    self.assertEqual(summary_qs["deaths"], 2)
+    qs_keys = [ev["key"] for c in br_qs.send_events.call_args_list for ev in c.args[0] if "key" in ev and ev.get("down")]
+    self.assertEqual(qs_keys, ["F6", "F6", "F9"])
+    br_qs.send_macro.assert_called_once_with("restart_level")
+
+  def test_trapped_zero_goal_room_triggers_quickload_or_restart_and_records_death(self) -> None:
+    s_rm1 = _state(
+        room=1,
+        col=2,
+        row=2,
+        level=3,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "WWWWWWWWWW", "..._......"],
+        below_top_row="..........",
+        links={"down": 8},
+    )
+    s_trapped = _state(
+        room=8,
+        col=3,
+        row=2,
+        level=3,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "WWWWWWWWWW", "WWW....WWW"],
+        left_edge_col="WWW",
+        right_edge_col="WWW",
+        links={"left": 0, "right": 0, "up": 0, "down": 0},
+    )
+    s_clear = _state(room=1, col=8, row=2, level=4, have_sword=1)
+
+    # 1. With use_quicksave=True and prior F6 saved in room 1, landing in a 0-goal room triggers F9 quickload.
+    br_qs = mock.MagicMock()
+    br_qs.get_state.side_effect = [s_rm1, s_trapped, s_trapped, s_trapped, s_clear]
+    br_qs.send_skill.return_value = {"status": "ok", "reason": "dropped", "room_changed": True}
+    cl = mock.MagicMock()
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary_qs = run_episode(br_qs, client=cl, max_steps=6, use_quicksave=True)
+    self.assertTrue(summary_qs["cleared"])
+    self.assertEqual(summary_qs["deaths"], 1)
+    qs_keys = [ev["key"] for c in br_qs.send_events.call_args_list for ev in c.args[0] if "key" in ev and ev.get("down")]
+    self.assertEqual(qs_keys, ["F6", "F9"])
+    br_qs.send_macro.assert_not_called()
+
+    # 2. Without quicksave, starting/landing in a 0-goal room triggers restart_level instead of deaths == 0 break.
+    br_no_qs = mock.MagicMock()
+    br_no_qs.get_state.side_effect = [s_trapped, s_trapped, s_clear]
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary_no = run_episode(br_no_qs, client=cl, max_steps=4, use_quicksave=False)
+    self.assertTrue(summary_no["cleared"])
+    self.assertEqual(summary_no["deaths"], 1)
+    br_no_qs.send_macro.assert_called_once_with("restart_level")
+
+  def test_fatal_pits_only_recorded_for_row2_safe_hang_drop_and_chomper_walkable(self) -> None:
+    cl = mock.MagicMock()
+    # Intra-room r == 0 safe_hang_drop death must NOT be added to fatal_pits.
+    s_r0 = _state(
+        room=8,
+        col=2,
+        row=0,
+        level=1,
+        grid=["..._......", "....WWWWWW", "WWWWWWWWWW"],
+    )
+    s_dead_r0 = _state(room=8, col=3, row=1, level=1, alive=False)
+    s_clear_l1 = _state(room=8, col=3, row=1, level=2)
+    with tempfile.TemporaryDirectory() as td:
+      mem_r0 = Path(td) / "mem_r0.json"
+      br_r0 = mock.MagicMock()
+      br_r0.get_state.side_effect = [s_r0, s_dead_r0, s_clear_l1]
+      br_r0.send_skill.return_value = {"status": "ok", "reason": "dropped", "room_changed": False}
+      with mock.patch("pop_agent.simple_agent.time.sleep"):
+        summary_r0 = run_episode(br_r0, client=cl, max_steps=4, memory_path=mem_r0)
+      self.assertEqual(summary_r0["deaths"], 1)
+      self.assertEqual(SimpleFogMap.load(mem_r0).fatal_pits, set())
+
+      # Downward r == 2 safe_hang_drop death MUST still be added to fatal_pits.
+      s_r2 = _state(
+          room=12,
+          col=2,
+          row=2,
+          level=3,
+          grid=["WWWWWWWWWW", "WWWWWWWWWW", "..._......"],
+          below_top_row="..........",
+          links={"down": 13},
+      )
+      s_dead_r2 = _state(room=13, col=3, row=2, level=3, alive=False)
+      s_clear_l3 = _state(room=12, col=2, row=2, level=4)
+      mem_r2 = Path(td) / "mem_r2.json"
+      br_r2 = mock.MagicMock()
+      br_r2.get_state.side_effect = [s_r2, s_dead_r2, s_dead_r2, s_clear_l3]
+      br_r2.send_skill.return_value = {"status": "ok", "reason": "dropped", "room_changed": True}
+      with mock.patch("pop_agent.simple_agent.time.sleep"):
+        summary_r2 = run_episode(br_r2, client=cl, max_steps=4, memory_path=mem_r2)
+      self.assertEqual(summary_r2["deaths"], 1)
+      self.assertEqual(SimpleFogMap.load(mem_r2).fatal_pits, {(12, 2, "safe_hang_drop_R")})
+
+    # Chomper ('c') is walkable/ledge-usable in _LEDGE (can cross chomper tile to reach right exit).
+    s_chomper = _state(
+        room=4,
+        col=2,
+        row=1,
+        level=3,
+        grid=["WWWWWWWWWW", "....c.....", "WWWWWWWWWW"],
+        links={"right": 5},
+    )
+    self.assertIn("GO_RIGHT", available_goals(s_chomper))
+
+  def test_ping_pong_disconnected_row_bounce_breaks_and_blocks_cycle_exit(self) -> None:
+    # 1. With (room, row) BFS, rm11 (row 2 alcove) -> rm12 immediately masks GO_UP back to rm11
+    #    on the very first visit to rm12, exiting to rm13 in 2 steps with 0 API calls.
+    s_12 = _state(
+        room=12,
+        col=1,
+        row=0,
+        level=3,
+        have_sword=1,
+        grid=["WP__PT.P__", "WP__WWWP__", "PPDDWWWWDD"],
+        left_edge_col="WWP",
+        right_edge_col="WWP",
+        above_bottom_row="WP__WWWP__",
+        links={"left": 0, "right": 13, "up": 11, "down": 0},
+    )
+    s_11 = _state(
+        room=11,
+        col=1,
+        row=2,
+        level=3,
+        have_sword=1,
+        grid=[".TT..TT.__", "WWWWWWWP__", "WP__WWWP__"],
+        left_edge_col=".WW",
+        right_edge_col=".WW",
+        below_top_row="WP__PT.P__",
+        links={"left": 10, "right": 14, "up": 0, "down": 12},
+    )
+    s_13_clear = _state(room=13, col=0, row=2, level=4, have_sword=1)
+
+    br_bfs = mock.MagicMock()
+    br_bfs.get_state.side_effect = [s_11, s_12, s_12, s_13_clear, s_13_clear]
+    br_bfs.send_skill.side_effect = [
+        {"status": "ok", "reason": "dropped", "room_changed": True},
+        {"status": "ok", "reason": "jumped", "room_changed": True},
+    ]
+    cl_bfs = mock.MagicMock()
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      sum_bfs = run_episode(br_bfs, client=cl_bfs, max_steps=6)
+    self.assertTrue(sum_bfs["cleared"])
+    self.assertEqual(sum_bfs["motor_steps"], 2)
+    self.assertEqual(cl_bfs.decisions.create.call_count, 0)
+
+    # 2. Horizontal same-row wall-split fallback: rm22 has a mid-room wall 'W' at c=4 separating
+    #    c=0..3 from c=5..9 -> rm23 (?UNVISITED), so BFS sees rm22->right->23 and recommends RIGHT
+    #    from rm21. Once 22 -> 21 -> 22 -> 21 occurs, pp_t + blocked_exits breaks the cycle and exits rm20.
+    s_a = _state(
+        room=21, col=2, row=1, level=3, have_sword=1,
+        grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"],
+        links={"left": 20, "right": 22},
+    )
+    s_b = _state(
+        room=22, col=1, row=1, level=3, have_sword=1,
+        grid=["WWWWWWWWWW", "....W.....", "WWWWWWWWWW"],
+        links={"left": 21, "right": 23},
+    )
+    s_20_clear = _state(room=20, col=9, row=1, level=4, have_sword=1)
+    br_pp = mock.MagicMock()
+    br_pp.get_state.side_effect = [
+        s_a,
+        s_b, s_b,
+        s_a, s_a,
+        s_b, s_b,
+        s_a, s_a,
+        s_20_clear, s_20_clear,
+    ]
+    br_pp.send_skill.side_effect = [
+        {"status": "ok", "reason": "right", "room_changed": True},
+        {"status": "ok", "reason": "left", "room_changed": True},
+        {"status": "ok", "reason": "right", "room_changed": True},
+        {"status": "ok", "reason": "left", "room_changed": True},
+        {"status": "ok", "reason": "left", "room_changed": True},
+    ]
+    cl_pp = mock.MagicMock()
+    cl_pp.decisions.create.return_value = SimpleNamespace(
+        answers={"goal": SimpleNamespace(choice="GO_RIGHT", confidence=0.9, probabilities={})}
+    )
+    with tempfile.TemporaryDirectory() as td, mock.patch("pop_agent.simple_agent.time.sleep"):
+      map_out = Path(td) / "map.json"
+      sum_pp = run_episode(br_pp, client=cl_pp, max_steps=10, map_out=map_out)
+      saved_dict = json.loads(map_out.read_text(encoding="utf-8"))
+    self.assertTrue(sum_pp["cleared"])
+    self.assertEqual(sum_pp["motor_steps"], 5)
+    self.assertIn([21, 1, "right"], saved_dict["blocked_exits"])
+
+  def test_room_row_bfs_skips_disconnected_floor_pocket(self) -> None:
+    fog = SimpleFogMap()
+    # Room 11 (row=2) can go down to Room 12 (row=0 isolated solid pocket) or left to unvisited Room 10.
+    # Room 12 has an unvisited right exit on row=2, but row=0 has solid floor above row=1 walls so
+    # (12, 0) cannot reach (12, 2). recommended_exit_dir from (11, 2) must NOT recommend DOWN!
+    s11 = _state(
+        room=11,
+        col=1,
+        row=2,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "WWWWWWWWWW", "._........"],
+        left_edge_col="WW.",
+        right_edge_col="WWW",
+        below_top_row="WPWWWWWWWW",
+        links={"left": 10, "right": 0, "up": 0, "down": 12},
+    )
+    s12 = _state(
+        room=12,
+        col=1,
+        row=0,
+        have_sword=1,
+        grid=["WPWWWWWWWW", "WWWWWWWWWW", ".........."],
+        left_edge_col="WWW",
+        right_edge_col="WW.",
+        above_bottom_row="._........",
+        links={"left": 0, "right": 13, "up": 11, "down": 0},
+    )
+    fog.observe(s11)
+    fog.observe(s12)
+    self.assertEqual(fog.bfs_paths(11, False, start_row=2), {11: [], 12: [("down", 12)]})
+    self.assertEqual(fog.recommended_exit_dir(s11), "LEFT")
+    # Even if Room 11 has no left exit, (12, 2) is NOT reachable from (11, 2) so it returns "".
+    s11_no_left = _state(
+        room=11,
+        col=1,
+        row=2,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "WWWWWWWWWW", "._........"],
+        left_edge_col="WWW",
+        right_edge_col="WWW",
+        below_top_row="WPWWWWWWWW",
+        links={"left": 0, "right": 0, "up": 0, "down": 12},
+    )
+    fog.observe(s11_no_left)
+    self.assertEqual(fog.recommended_exit_dir(s11_no_left), "")
+
+  def test_flee_guard_inner_loop_breaks_when_flee_resolved_same_room(self) -> None:
+    # Turn 1: GO_DOWN sets cg={"FLEE_GUARD": ...}; Turn 2: FLEE_GUARD drops from row 1 to row 2
+    # inside the same room so step_i=1 must recompute cg rather than reusing stale cg.
+    s_walk = _state(room=1, col=0, row=1, level=1, grid=["WWWWWWWWWW", "...__W....", "WWW.._...."], links={"down": 2})
+    s_flee = _state(
+        room=1, col=2, row=1, level=1,
+        grid=["WWWWWWWWWW", "...__W....", "WWW.._...."],
+        links={"down": 2},
+        guard={"room": 1, "col": 0, "row": 1, "x": 60, "y": 118, "alive": True, "hp": 3},
+    )
+    s_escaped = _state(
+        room=1, col=3, row=2, level=1,
+        grid=["WWWWWWWWWW", "...__W....", "WWW.._...."],
+        links={"down": 2},
+        guard={"room": 1, "col": 0, "row": 1, "x": 60, "y": 118, "alive": True, "hp": 3},
+    )
+    s_clear = _state(room=2, col=5, row=0, level=2)
+    br = mock.MagicMock()
+    br.get_state.side_effect = [s_walk, s_flee, s_escaped, s_clear, s_clear]
+    br.send_skill.side_effect = [
+        {"status": "reached", "reason": "reached", "room_changed": False},
+        {"status": "ok", "reason": "dropped", "room_changed": True},
+    ]
+    cl = mock.MagicMock()
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary = run_episode(br, client=cl, max_steps=6)
+    self.assertTrue(summary["cleared"])
+    self.assertEqual(summary["motor_steps"], 3)
+
+  def test_zero_hp_ghost_guard_ignored(self) -> None:
+    fog = SimpleFogMap()
+    st_ghost = _state(
+        room=1, col=3, row=1, level=1,
+        grid=["WWWWWWWWWW", "TT.P_WWWWW", "WWWWWWWWWW"],
+        links={"down": 2},
+        guard={"room": 1, "col": 0, "row": 1, "x": 120, "hp": 0, "alive": True},
+    )
+    fog.observe(st_ghost)
+    self.assertEqual(fog.guard_rooms, [])
+    self.assertNotIn("FLEE_GUARD", available_goals(st_ghost, fog))
 
 
 if __name__ == "__main__":
