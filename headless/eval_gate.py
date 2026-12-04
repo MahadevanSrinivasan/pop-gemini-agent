@@ -85,6 +85,7 @@ def evaluate_policy_gate(
     seed: int = 42,
     min_level_clear_rate: float = 0.66,
     baseline: GateResult | None = None,
+    bridge: HeadlessPiBridge | None = None,
 ) -> GateResult:
   """Evaluates ``policy`` on blank-slate fixed-seed episodes across ``levels``.
 
@@ -97,6 +98,7 @@ def evaluate_policy_gate(
     seed: Base RNG seed for deterministic per-episode sampling.
     min_level_clear_rate: Minimum required clear rate on every level.
     baseline: Optional champion ``GateResult`` for non-regression gating.
+    bridge: Optional existing ``HeadlessPiBridge`` to reuse without double-init.
 
   Returns:
     A ``GateResult`` summarizing per-level and aggregate metrics and pass/fail.
@@ -114,12 +116,15 @@ def evaluate_policy_gate(
         reason="empty levels or non-positive episodes_per_level",
     )
 
-  env = HeadlessSDLPoPEnv(render_enabled=False)
-  bridge = HeadlessPiBridge(
-      env=env,
-      start_level=level_list[0],
-      auto_advance_level=True,
-  )
+  owns_bridge = bridge is None
+  if owns_bridge:
+    env = HeadlessSDLPoPEnv(render_enabled=False)
+    bridge = HeadlessPiBridge(
+        env=env,
+        start_level=level_list[0],
+        auto_advance_level=True,
+    )
+  assert bridge is not None
   per_level: dict[int, dict[str, float]] = {}
   total_clears = 0
   total_deaths = 0
@@ -170,7 +175,8 @@ def evaluate_policy_gate(
       total_runs += episodes_per_level
   finally:
     time.sleep = orig_sleep  # type: ignore[assignment]
-    bridge.close()
+    if owns_bridge:
+      bridge.close()
 
   overall_clear_rate = total_clears / float(total_runs)
   avg_deaths = total_deaths / float(total_runs)
