@@ -522,6 +522,191 @@ class HeadlessPiBridgeTest(absltest.TestCase):
       st, rs = b._skill_safe_hang_drop("R", timeout=4.0)
     self.assertEqual((st, rs), ("ok", "dropped"))
 
+  def test_blind_sprint_jumps_4tile_pit_only_into_open_gate_and_climb_holds_2500ms(self) -> None:
+    b = self._bridge
+    raw = bytes(3000)
+    # rm=7 row 0: c=4 loose(11), c=3..0 empty(0), c=-1 gate(4, bg=99).
+    def open_gate_tiles(_r: Any, _rm: int, _row: int, col: int) -> tuple[int, int]:
+      if col == -1:
+        return (4, 99)
+      if 0 <= col <= 3:
+        return (0, 0)
+      if col == 4:
+        return (11, 0)
+      return (1, 0)
+
+    k_run = {
+        "room": 7, "col": 5, "row": 0, "x": 138, "y": 55, "dir": "L",
+        "action": 1, "alive": True, "sword": 0, "charid": 0, "frame": 10,
+        "fall_x": 0, "fall_y": 0, "curr_seq": 0,
+    }
+    k_jumped = dict(k_run, col=4, x=116, frame=39)
+    k_gate = dict(k_run, room=2, col=9, x=190, frame=10, action=1)
+    k_room2 = dict(k_run, room=2, col=8, x=178, frame=11, action=1)
+    snap_run = {
+        "raw": raw, "drawn_room": 7, "kid": k_run,
+        "guard": {"room": 0, "alive": False, "hp": 0},
+        "guard_full": {"room": 0, "alive": False, "hp": 0},
+        "links": {"left": 2, "right": 10, "up": 0, "down": 22},
+    }
+    snap_jumped = dict(snap_run, kid=k_jumped)
+    snap_gate = dict(snap_run, drawn_room=2, kid=k_gate)
+    snap_room2 = dict(snap_run, drawn_room=2, kid=k_room2)
+
+    def open_gate_seq(r: Any, rm: int, row: int, col: int) -> tuple[int, int]:
+      if rm == 2:
+        return (4, 99) if col == 9 else (1, 0)
+      return open_gate_tiles(r, rm, row, col)
+
+    with (
+        mock.patch.object(
+            b,
+            "_snap",
+            side_effect=[
+                snap_run, snap_run, snap_jumped, snap_gate,
+            ] + [snap_room2] * 10,
+        ),
+        mock.patch.object(b, "_turn_to", return_value=snap_run),
+        mock.patch.object(b, "_tile_at", side_effect=open_gate_seq),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key"),
+        mock.patch.object(b, "_midair_grab_and_climb", return_value=(6, 63)),
+        mock.patch.object(b, "_wait_true_idle", return_value=snap_room2),
+    ):
+      st, rs = b._skill_blind_sprint("L", max_sec=2.0)
+    self.assertEqual((st, rs), ("ok", "passed_gate"))
+
+    # Closed gate (bg=0) across 4-tile pit stops safely at pit_edge.
+    with (
+        mock.patch.object(b, "_snap", return_value=snap_run),
+        mock.patch.object(b, "_turn_to", return_value=snap_run),
+        mock.patch.object(
+            b,
+            "_tile_at",
+            side_effect=lambda r, rm, row, c: (4, 0) if c == -1 else open_gate_tiles(r, rm, row, c),
+        ),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key"),
+        mock.patch.object(b, "_wait_true_idle", return_value=snap_run),
+    ):
+      st_cl, rs_cl = b._skill_blind_sprint("L", max_sec=2.0)
+    self.assertEqual((st_cl, rs_cl), ("stopped", "pit_edge"))
+
+    # _midair_grab_and_climb keeps UP held past 18 ticks (up to 2.5s = 30 ticks) to finish climbing.
+    hang_k = dict(k_run, col=-1, row=1, x=63, y=118, action=2, frame=91)
+    climbing_k = dict(hang_k, action=6, frame=138)
+    idle_k = dict(k_room2, action=0, curr_seq=6563)
+    snaps = [dict(snap_run, kid=hang_k), dict(snap_run, kid=hang_k)] + [
+        dict(snap_run, kid=climbing_k)
+    ] * 22 + [dict(snap_room2, kid=idle_k)]
+    with (
+        mock.patch.object(b, "_snap", side_effect=snaps),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key") as set_key_mock,
+    ):
+      act, _ = b._midair_grab_and_climb(7, 0, 1.0, 4)
+    self.assertEqual(act, 2)
+    self.assertTrue(any(c.args == ("UP", True) for c in set_key_mock.call_args_list))
+
+  def test_walk_to_waits_idle_near_chomper_and_fight_guard_stops_at_chomper(self) -> None:
+    b = self._bridge
+    raw = bytes(3000)
+    # _skill_walk_to(col=3, fast=True) from running col=9 x=65 (stale wrap) with chomper at col=1 waits 0.85s idle.
+    k_entry = {
+        "room": 11, "col": 9, "row": 1, "x": 65, "y": 118, "dir": "R",
+        "action": 1, "alive": True, "sword": 0, "charid": 0, "frame": 12,
+        "fall_x": 1, "fall_y": 0, "curr_seq": 0,
+    }
+    k_settled = dict(k_entry, col=3, x=112, action=0, frame=15)
+    snap_entry = {
+        "raw": raw, "drawn_room": 11, "kid": k_entry,
+        "guard": {"room": 0, "alive": False, "hp": 0},
+        "guard_full": {"room": 0, "alive": False, "hp": 0},
+        "links": {"left": 4, "right": 0, "up": 0, "down": 13},
+    }
+    snap_settled = dict(snap_entry, kid=k_settled)
+    with (
+        mock.patch.object(b, "_snap", return_value=snap_entry),
+        mock.patch.object(b, "_tile_at", side_effect=lambda _r, _rm, _row, c: (18, 0) if c == 1 else (1, 0)),
+        mock.patch.object(b, "_wait_true_idle", return_value=snap_settled) as wait_mock,
+    ):
+      st, rs = b._skill_walk_to(3, fast=True)
+    self.assertEqual((st, rs), ("reached", "already_at_col"))
+    wait_mock.assert_called_once_with(0.85)
+
+    # _skill_fight_guard stops with pit_in_front when closing across a chomper (col=4 == 18).
+    k_fg = dict(k_settled, room=22, row=0, col=3, x=114, y=55, sword=0)
+    snap_fg = {
+        "raw": raw, "drawn_room": 22, "kid": k_fg,
+        "hitp_curr": 3, "guardhp_curr": 3, "have_sword": 1,
+        "guard": {"room": 22, "row": 0, "col": 9, "x": 184, "dir": "L", "alive": True, "hp": 3},
+        "guard_full": {"room": 22, "row": 0, "col": 9, "x": 184, "dir": "L", "alive": True, "hp": 3, "frame": 166, "charid": 2},
+        "links": {"left": 3, "right": 21, "up": 2, "down": 0},
+    }
+    with (
+        mock.patch.object(b, "_snap", return_value=snap_fg),
+        mock.patch.object(b, "_tile_at", side_effect=lambda _r, _rm, _row, c: (18, 0) if c == 4 else (1, 0)),
+        mock.patch.object(b, "_set_key"),
+    ):
+      fg_st, fg_rs, _ = b._skill_fight_guard(max_sec=5.0)
+    self.assertEqual((fg_st, fg_rs), ("stopped", "pit_in_front"))
+
+    # _cross_chomper_tile going L across c=1 with c=-1 out-of-bounds (not can_c2) must clear into c=0 (x<=68), not brake on c=1 at x=76.
+    k_c1_edge = dict(k_settled, room=11, row=1, col=1, x=75, y=118, dir="L")
+    k_c0_safe = dict(k_c1_edge, col=0, x=66, action=0)
+    snaps_ch = [
+        dict(snap_entry, kid=dict(k_c1_edge, col=2, x=90)),
+        dict(snap_entry, kid=k_c1_edge),
+        dict(snap_entry, kid=k_c0_safe),
+        dict(snap_entry, kid=k_c0_safe),
+    ]
+    seen_ch_x: list[int] = []
+    def _track_snap() -> dict[str, Any]:
+      s = snaps_ch.pop(0) if len(snaps_ch) > 1 else snaps_ch[0]
+      seen_ch_x.append(s["kid"]["x"])
+      return s
+    with (
+        mock.patch.object(b, "_turn_to", return_value=snaps_ch[0]),
+        mock.patch.object(b, "_wait_chomper_safe", return_value=(snaps_ch[0], 0)),
+        mock.patch.object(b, "_snap", side_effect=_track_snap),
+        mock.patch.object(b, "_tile_at", side_effect=lambda _r, _rm, _row, c: (18, 0) if c == 1 else ((1, 0) if 0 <= c < 10 else (0, 0))),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key"),
+        mock.patch.object(b, "_wait_true_idle", return_value=snaps_ch[-1]),
+    ):
+      ch_st, ch_rs, _ = b._cross_chomper_tile(11, 1, 1, "L", on_tile=False)
+    self.assertEqual((ch_st, ch_rs), ("ok", "crossed"))
+    self.assertIn(66, seen_ch_x)
+
+    # _cross_chomper_tile going L across c=5 when c=3 is another chomper (0 <= clear_c2 < 10)
+    # stops at ch_col border (x <= 132) so slide lands inside c=4 rather than coasting onto c=3.
+    k_c5_pre = dict(k_settled, room=9, row=2, col=6, x=150, y=181, dir="L")
+    k_c5_brk = dict(k_c5_pre, col=5, x=131)
+    k_c4_idle = dict(k_c5_pre, col=4, x=117, action=0)
+    snaps_adj = [
+        dict(snap_entry, drawn_room=9, kid=k_c5_pre),
+        dict(snap_entry, drawn_room=9, kid=k_c5_brk),
+        dict(snap_entry, drawn_room=9, kid=k_c4_idle),
+    ]
+    seen_adj_x: list[int] = []
+    def _track_adj() -> dict[str, Any]:
+      s = snaps_adj.pop(0) if len(snaps_adj) > 1 else snaps_adj[0]
+      seen_adj_x.append(s["kid"]["x"])
+      return s
+    with (
+        mock.patch.object(b, "_turn_to", return_value=snaps_adj[0]),
+        mock.patch.object(b, "_wait_chomper_safe", return_value=(snaps_adj[0], 0)),
+        mock.patch.object(b, "_snap", side_effect=_track_adj),
+        mock.patch.object(b, "_tile_at", side_effect=lambda _r, _rm, _row, c: (18, 0) if c in (3, 5) else ((1, 0) if 0 <= c < 10 else (0, 0))),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key"),
+        mock.patch.object(b, "_wait_true_idle", return_value=snaps_adj[-1]),
+    ):
+      adj_st, adj_rs, _ = b._cross_chomper_tile(9, 2, 5, "L", on_tile=False)
+    self.assertEqual((adj_st, adj_rs), ("ok", "crossed"))
+    self.assertNotIn(117, seen_adj_x[:-1])
+    self.assertIn(131, seen_adj_x)
+
 
 if __name__ == "__main__":
   absltest.main()

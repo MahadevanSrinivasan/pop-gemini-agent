@@ -1025,11 +1025,29 @@ class HeadlessPiBridge:
           return "reached", "room_changed", waited_ticks
         if kc["row"] != start_row:
           return "stopped", "row_changed", waited_ticks
-        if not can_c2 and can_c1 and (
-            (step_dir == "R" and kc["x"] >= 58 + ch_col * 14 + 10)
-            or (step_dir == "L" and kc["x"] <= 58 + ch_col * 14 + 4)
-        ):
-          break
+        if not can_c2 and can_c1:
+          if 0 <= clear_c2 < 10:
+            near_clear = (
+                step_dir == "R"
+                and kc["col"] >= ch_col
+                and kc["x"] >= 58 + ch_col * 14 + 9
+            ) or (
+                step_dir == "L"
+                and kc["col"] <= ch_col
+                and kc["x"] <= 58 + ch_col * 14 + 4
+            )
+          else:
+            near_clear = (
+                step_dir == "R"
+                and kc["col"] >= clear_c1
+                and kc["x"] >= 58 + clear_c1 * 14 + 3
+            ) or (
+                step_dir == "L"
+                and kc["col"] <= clear_c1
+                and kc["x"] <= 58 + clear_c1 * 14 + 10
+            )
+          if near_clear:
+            break
         past_c1 = (step_dir == "R" and kc["col"] >= clear_c1) or (
             step_dir == "L" and kc["col"] <= clear_c1
         )
@@ -1051,7 +1069,7 @@ class HeadlessPiBridge:
       self._set_key("LEFTSHIFT", True)
       self._step_ticks(3)
       self._set_key("LEFTSHIFT", False)
-    self._wait_true_idle(0.35)
+    self._wait_true_idle(0.75)
     kc_end = self._snap()["kid"]
     if not kc_end["alive"]:
       return "stopped", "died", waited_ticks
@@ -1574,7 +1592,14 @@ class HeadlessPiBridge:
         == 11
     )
     if kid["action"] != 0 and not on_loose:
-      snap = self._wait_true_idle(0.20 if fast else 0.45)
+      px_col = min(9, max(0, (kid["x"] - 58) // 14))
+      lo_c, hi_c = max(0, min(px_col, target_col) - 1), min(9, max(px_col, target_col) + 1)
+      chomper_near = any(
+          self._tile_at(snap["raw"], start_room, start_row, c)[0] == 18
+          for c in range(lo_c, hi_c + 1)
+      )
+      wait_s = 0.85 if (not fast or chomper_near or kid["col"] in (-1, 9, 10)) else 0.20
+      snap = self._wait_true_idle(wait_s)
       kid = snap["kid"]
       if not kid["alive"]:
         return "stopped", "died"
@@ -2756,7 +2781,7 @@ class HeadlessPiBridge:
       hang_x = hang_k["x"]
       self._set_key("UP", True)
       try:
-        for _ in range(_sec_to_ticks(1.55)):
+        for _ in range(_sec_to_ticks(2.5)):
           self._step_ticks(1)
           ck = self._snap()["kid"]
           if (
@@ -2936,7 +2961,11 @@ class HeadlessPiBridge:
           and pit_w <= 3
       )
       if runway_behind < (4 if pit_is_mirror else 3) and not already_far_on_r2:
-        back_col = max_back
+        back_col = (
+            edge_col - 2 * delta
+            if (fast and pit_w >= 4 and not pit_is_mirror and abs(max_back - edge_col) >= 2)
+            else max_back
+        )
         no_link = (
             back_col in (0, 9)
             and snap["links"].get("left" if back_col == 0 else "right", 0) == 0
@@ -3054,7 +3083,7 @@ class HeadlessPiBridge:
       if not short_runway and not (
           fast
           and abs(self._snap()["kid"]["x"] - edge_x)
-          >= (42 if pit_is_mirror else 28)
+          >= (42 if pit_is_mirror else (26 if pit_w >= 4 else 28))
       ):
         far_c = edge_col - 4 * delta
         far_ok = 0 <= far_c < 10
@@ -3129,7 +3158,7 @@ class HeadlessPiBridge:
                     else (
                         10
                         if has_close_plate_ahead
-                        else (25 if pit_w >= 4 else 24)
+                        else (27 if pit_w >= 4 else 24)
                     )
                 )
             )
@@ -3137,7 +3166,7 @@ class HeadlessPiBridge:
                 (k["frame"] >= 6)
                 if pit_is_mirror
                 else (
-                    (k["frame"] in (8, 9, 10, 11))
+                    (k["frame"] >= 6)
                     if pit_w >= 4
                     else (
                         (k["frame"] >= 6)
@@ -3617,15 +3646,19 @@ class HeadlessPiBridge:
       behind_tid, _ = self._tile_at(
           snap_now["raw"], k_now["room"], k_now["row"], k_col - fwd_step
       )
-      front_haz = self._is_walk_hazard(
-          snap_now["raw"],
-          k_now["room"],
-          k_now["row"],
-          k_col + fwd_step,
-          front_tid,
-      ) or _is_blocking(front_tid, front_bg)
+      front_haz = (
+          front_tid == 18
+          or self._is_walk_hazard(
+              snap_now["raw"],
+              k_now["room"],
+              k_now["row"],
+              k_col + fwd_step,
+              front_tid,
+          )
+          or _is_blocking(front_tid, front_bg)
+      )
       x_in_tile = (k_now["x"] - 58) % 14
-      at_front_edge = (guard_dir == "L" and x_in_tile <= 5) or (
+      at_front_edge = front_tid == 18 or (guard_dir == "L" and x_in_tile <= 5) or (
           guard_dir == "R" and x_in_tile >= 9
       )
       pit_behind = behind_tid in (0, 2, 9, 11)
@@ -4158,11 +4191,20 @@ class HeadlessPiBridge:
                   else (58 + (edge_col + 1) * 14)
               )
               dist_px = (k["x"] - lip_x) if dir_str == "L" else (lip_x - k["x"])
-              if pit_w >= 4:
+              land_c = edge_col + (pit_w + 1) * delta
+              land_tid, land_bg = self._tile_at(
+                  raw, k["room"], start_row, land_c
+              )
+              timed_gate_jump = (
+                  pit_w == 4 and land_tid == 4 and land_bg >= 32
+              )
+              if pit_w >= 5 or (pit_w == 4 and not timed_gate_jump):
                 self._set_key(dir_key, False)
                 self._wait_true_idle(0.35)
                 return "stopped", "pit_edge"
-              if pit_w == 3:
+              if pit_w >= 4:
+                trig = (dist_px <= 27 and k["frame"] >= 6) or dist_px <= 4
+              elif pit_w == 3:
                 trig = (dist_px <= 31 and 7 <= k["frame"] <= 14) or dist_px <= 4
               else:
                 trig = (dist_px <= 25 and k["frame"] >= 6) or dist_px <= 4

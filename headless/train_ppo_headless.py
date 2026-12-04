@@ -102,6 +102,11 @@ flags.DEFINE_integer(
     "Blank-slate evaluation runs per level.",
     lower_bound=1,
 )
+flags.DEFINE_float(
+    "eval_temp",
+    0.0,
+    "Evaluation sampling temperature (0.0 for deterministic greedy eval).",
+)
 flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_string(
     "out_model",
@@ -156,11 +161,13 @@ def evaluate_model(
     runs_per_level: int = 3,
     max_steps: int = 180,
     bridge: HeadlessPiBridge | None = None,
+    temperature: float = 0.0,
+    seed: int = 42,
 ) -> dict[int, dict[str, Any]]:
   """Runs strict zero-cheat, blank-slate evaluation across `levels`.
 
   Every run resets `bridge.reset(level)`, uses a fresh empty `SimpleFogMap`,
-  greedy `temperature=0.0`, `use_quicksave=False`, zero snapshots, zero LLMs.
+  `use_quicksave=False`, zero snapshots, zero LLMs.
   """
   own_bridge = bridge is None
   active_bridge = bridge if bridge is not None else HeadlessPiBridge(start_level=1)
@@ -173,7 +180,12 @@ def evaluate_model(
         deaths_list: list[int] = []
         wall_list: list[float] = []
         rooms_list: list[int] = []
-        for _ in range(runs_per_level):
+        for ep_idx in range(runs_per_level):
+          ep_rng = (
+              random.Random(int(seed) + lvl * 1009 + ep_idx)
+              if temperature > 0.0
+              else None
+          )
           active_bridge.reset(lvl)
           policy.reset_memory()
           t0 = time.perf_counter()
@@ -184,7 +196,9 @@ def evaluate_model(
               use_quicksave=False,
               student_policy=policy,
               student_margin=0.0,
-              student_temperature=0.0,
+              student_temperature=temperature,
+              student_rng=ep_rng,
+              adaptive_temp=True,
           )
           wall = time.perf_counter() - t0
           clears += int(bool(summary.get("cleared")))
@@ -210,15 +224,17 @@ def evaluate_model(
 
 def _selection_score(
     eval_res: Mapping[int, Mapping[str, Any]],
-) -> tuple[int, float, float, float]:
-  """Scores an evaluation dict: prioritize all-levels cleared, then clear rate."""
+) -> tuple[int, int, int, float, float, float]:
+  """Scores an evaluation dict: prioritize all-levels passing, then clear rate."""
   all_full = int(all(v["clears"] == v["runs"] for v in eval_res.values()))
+  all_gate = int(all(v["clear_rate"] >= 0.66 - 1e-9 for v in eval_res.values()))
+  n_cleared = sum(1 for v in eval_res.values() if v["clears"] > 0)
   mean_rate = sum(v["clear_rate"] for v in eval_res.values()) / max(
       1, len(eval_res)
   )
   neg_deaths = -sum(v["avg_deaths"] for v in eval_res.values())
   neg_steps = -sum(v["avg_steps"] for v in eval_res.values())
-  return (all_full, mean_rate, neg_deaths, neg_steps)
+  return (all_full, all_gate, n_cleared, mean_rate, neg_deaths, neg_steps)
 
 
 def train_ppo(
@@ -242,6 +258,7 @@ def train_ppo(
     go_explore_prob: float,
     eval_every: int,
     eval_runs: int,
+    eval_temp: float = 0.0,
     seed: int,
     out_model: str | Path,
     init_model: str | Path = "",
@@ -263,7 +280,7 @@ def train_ppo(
   archive: dict[int, dict[tuple[int, int, int, int, int], ArchiveCell]] = {}
   recent_clear_rate: dict[int, float] = {lvl: 0.0 for lvl in levels}
 
-  best_score: tuple[int, float, float, float] | None = None
+  best_score: tuple[int, int, int, float, float, float] | None = None
   best_eval: dict[int, dict[str, Any]] = {}
   history: list[dict[str, Any]] = []
   out_path = Path(out_model)
@@ -455,6 +472,8 @@ def train_ppo(
               runs_per_level=eval_runs,
               max_steps=max_steps,
               bridge=bridge,
+              temperature=eval_temp,
+              seed=seed,
           )
           score = _selection_score(eval_res)
           it_log["eval"] = eval_res
@@ -491,12 +510,12 @@ def train_ppo(
         )
         logging.info("%s", iter_msg)
         print(iter_msg, flush=True)
-        if best_score is not None and best_score[0] == 1 and best_score[2] >= -2.0:
+        if best_score is not None and best_score[0] == 1 and best_score[-2] >= -2.0:
           logging.info(
               "All levels cleared %d/%d cleanly (total avg deaths=%.2f) at iter %d!",
               eval_runs,
               eval_runs,
-              -best_score[2],
+              -best_score[-2],
               it,
           )
           break
@@ -507,7 +526,12 @@ def train_ppo(
   if out_path.is_file():
     best_policy = ActorCriticPolicy.from_file(out_path)
     final_eval = evaluate_model(
-        best_policy, levels, runs_per_level=eval_runs, max_steps=max_steps
+        best_policy,
+        levels,
+        runs_per_level=eval_runs,
+        max_steps=max_steps,
+        temperature=eval_temp,
+        seed=seed,
     )
     size_kb = out_path.stat().st_size / 1024.0
     num_params = best_policy.num_params
@@ -539,7 +563,12 @@ def main(argv: Sequence[str]) -> None:
     model_path = f.init_model or f.out_model
     policy = ActorCriticPolicy.from_file(model_path)
     res = evaluate_model(
-        policy, levels, runs_per_level=f.eval_runs, max_steps=f.max_steps
+        policy,
+        levels,
+        runs_per_level=f.eval_runs,
+        max_steps=f.max_steps,
+        temperature=f.eval_temp,
+        seed=f.seed,
     )
     out = {
         "model_path": model_path,
@@ -570,6 +599,7 @@ def main(argv: Sequence[str]) -> None:
       go_explore_prob=f.go_explore_prob,
       eval_every=f.eval_every,
       eval_runs=f.eval_runs,
+      eval_temp=f.eval_temp,
       seed=f.seed,
       out_model=f.out_model,
       init_model=f.init_model,

@@ -2427,6 +2427,147 @@ class SimpleAgentTest(parameterized.TestCase):
         ["GO_LEFT", "PRESS_BUTTON", "GO_LEFT", "PRESS_BUTTON", "GO_RIGHT"],
     )
 
+  def test_row1_safe_hang_drop_to_row2_same_col_and_facing_gd2_guard_blocked(self) -> None:
+    # Level 3 rm=11 c=7 r=1 drops directly to (2, 7) via safe_hang_drop R instead of looping via r=0.
+    s_rm11 = _state(
+        room=11,
+        col=7,
+        row=1,
+        level=3,
+        have_sword=1,
+        grid=[".TT..TT.__", "WWWWWWWP__", "WP__WWWP__"],
+        below_top_row="WP__PT.P__",
+        links={"left": 10, "right": 14, "up": 0, "down": 12},
+    )
+    self.assertIn("GO_DOWN", available_goals(s_rm11))
+    self.assertEqual(next_step(s_rm11, "GO_DOWN"), ("safe_hang_drop", {"dir": "R"}))
+
+    # Level 4 rm=18 with live guard at col=6, x=142, dir="L" blocks lethal pit jump onto col=4.
+    s_rm18_facing = _state(
+        room=18,
+        col=0,
+        row=0,
+        level=4,
+        have_sword=1,
+        grid=["DO__BTT...", "WW__WWWWWW", "WWssWWWWWW"],
+        left_edge_col="OWW",
+        right_edge_col=".WW",
+        links={"left": 17, "right": 10, "up": 9},
+        gates=[{"row": 0, "col": 1, "tile_id": 4, "type": "gate", "is_open": True}],
+        guard={"room": 18, "col": 6, "row": 0, "x": 142, "dir": "L", "hp": 3, "alive": True},
+    )
+    av_facing = available_goals(s_rm18_facing)
+    self.assertIn("GO_LEFT", av_facing)
+    self.assertNotIn("PRESS_BUTTON", av_facing)
+    self.assertNotIn("FIGHT_GUARD", av_facing)
+
+    # Guard farther back (x=156) still permits the pit jump.
+    s_rm18_far = dict(
+        s_rm18_facing,
+        guard={"room": 18, "col": 7, "row": 0, "x": 156, "dir": "L", "hp": 3, "alive": True},
+    )
+    self.assertIn("PRESS_BUTTON", available_goals(s_rm18_far))
+
+  def test_fight_guard_crosses_chomper_first_and_sprint_respects_same_row_down_exit(self) -> None:
+    # Level 4 rm=22: armed Kid at (0, 3) with chomper at (0, 4) and guard at (0, 9) crosses via walk_to(5) first.
+    s_rm22 = _state(
+        room=22,
+        col=3,
+        row=0,
+        level=4,
+        have_sword=1,
+        grid=[".P_.cTT...", ".PDWWWWWWW", "WWWWWWWWWW"],
+        links={"left": 3, "right": 21, "up": 2, "down": 0},
+        guard={"room": 22, "row": 0, "col": 9, "x": 184, "dir": "L", "hp": 3, "alive": True},
+    )
+    self.assertEqual(next_step(s_rm22, "FIGHT_GUARD"), ("walk_to", {"col": 5}))
+
+    # Once past the chomper at (0, 5), FIGHT_GUARD engages directly with fight_guard.
+    s_rm22_past = dict(s_rm22)
+    s_rm22_past["kid"] = dict(s_rm22["kid"], col=5, x=152)
+    self.assertEqual(next_step(s_rm22_past, "FIGHT_GUARD"), ("fight_guard", {"max_sec": 25.0}))
+
+    # sprint_steps after a remote button press must not override GO_DOWN on current row with GO_LEFT.
+    s1 = _state(room=1, col=8, row=1, level=4, have_sword=1, grid=["_________t", "T...TEETBG", "WWWWWWWWWW"], left_edge_col="tOW", right_edge_col="_.W", links={"left": 8, "right": 2, "down": 3})
+    s8_btn = _state(room=8, col=2, row=2, level=4, have_sword=1, grid=["...._____t", "___PT..BTO", "..BP__tWWW"], left_edge_col="tO.", right_edge_col="TOW", links={"left": 9, "right": 1, "down": 10})
+    s10_exit = _state(room=10, col=3, row=0, level=5, have_sword=1, grid=["...P..GTT.", "WWWWWWWWWW", "WWWWWWWWWW"], links={"left": 18, "right": 3, "up": 8})
+    bridge = mock.MagicMock()
+    cur_state = [s1]
+    def _send_skill(skill: str, **kw: Any) -> dict[str, Any]:
+      if cur_state[0]["drawn_room"] == 1 and skill == "walk_to" and kw.get("col") == -1:
+        cur_state[0] = s8_btn
+        return {"status": "reached", "reason": "room_changed", "room_changed": True}
+      if cur_state[0]["drawn_room"] == 8 and skill == "walk_to" and kw.get("col") == 3:
+        cur_state[0] = _state(room=8, col=3, row=2, level=4, have_sword=1, grid=["...._____t", "___PT..BTO", "..BP__tWWW"], left_edge_col="tO.", right_edge_col="TOW", links={"left": 9, "right": 1, "down": 10})
+        return {"status": "reached", "reason": "reached", "room_changed": False}
+      if cur_state[0]["drawn_room"] == 8 and skill == "safe_hang_drop":
+        cur_state[0] = s10_exit
+        return {"status": "ok", "reason": "dropped", "room_changed": True}
+      return {"status": "reached", "reason": "reached", "room_changed": False}
+    bridge.get_state.side_effect = lambda: cur_state[0]
+    bridge.send_skill.side_effect = _send_skill
+    seen_goals: list[str] = []
+    stu = mock.MagicMock()
+    stu.decide.side_effect = lambda st, fog, goals, **kw: mock.MagicMock(
+        goal="PRESS_BUTTON" if (st["drawn_room"] == 8 and "PRESS_BUTTON" in goals) else ("GO_DOWN" if "GO_DOWN" in goals else next(iter(goals))),
+        confidence=0.9, latency_ms=1.0, margin=0.9,
+        probs={g: 0.5 for g in goals},
+    )
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary = run_episode(
+          bridge, client=None, max_turns=8, use_quicksave=False,
+          student_policy=stu, student_margin=0.0, student_temperature=0.0,
+          on_goal_selected=lambda g, sk, pr, c, l: seen_goals.append(g),
+      )
+    self.assertTrue(summary["cleared"])
+    self.assertIn("GO_DOWN", seen_goals)
+    self.assertEqual(seen_goals[-1], "GO_DOWN")
+
+    # Conversely, when the recommended horizontal room has a closed gate 'G' (L7 rm=14 -> rm=19),
+    # sprint_steps overrides GO_DOWN on row 2 so the timed gate isn't missed.
+    s19_gate = _state(room=19, col=8, row=0, level=7, have_sword=1, grid=["TT....PPPP", "WWWWWWWWWW", "P..P..PGPP"], right_edge_col="..G", links={"left": 12, "right": 14})
+    s14_r0 = _state(room=14, col=0, row=0, level=7, have_sword=1, grid=[".B________", "PP________", "PPP_______"], left_edge_col="..O", links={"left": 19, "down": 21})
+    s14_btn = _state(room=14, col=1, row=0, level=7, have_sword=1, grid=[".B________", "PP________", "PPP_______"], left_edge_col="..O", links={"left": 19, "down": 21})
+    s14_r2 = _state(room=14, col=2, row=2, level=7, have_sword=1, grid=[".B________", "PP________", "PPP_______"], left_edge_col="..O", links={"left": 19, "down": 21})
+    s19_win = _state(room=19, col=7, row=2, level=8, have_sword=1)
+    br2 = mock.MagicMock()
+    cur2 = [s19_gate]
+    def _send_skill2(skill: str, **kw: Any) -> dict[str, Any]:
+      if cur2[0]["drawn_room"] == 19 and skill == "walk_to":
+        cur2[0] = s14_r0
+        return {"status": "reached", "reason": "room_changed", "room_changed": True}
+      if cur2[0]["drawn_room"] == 14 and cur2[0]["kid"]["row"] == 0 and skill == "walk_to":
+        cur2[0] = s14_btn
+        return {"status": "reached", "reason": "reached", "room_changed": False}
+      if cur2[0]["drawn_room"] == 14 and cur2[0]["kid"]["row"] == 0 and skill == "safe_hang_drop":
+        cur2[0] = s14_r2
+        return {"status": "ok", "reason": "dropped", "room_changed": False}
+      if cur2[0]["drawn_room"] == 14 and cur2[0]["kid"]["row"] == 2 and skill == "blind_sprint":
+        cur2[0] = s19_win
+        return {"status": "ok", "reason": "passed_gate", "room_changed": True}
+      return {"status": "reached", "reason": "reached", "room_changed": False}
+    br2.get_state.side_effect = lambda: cur2[0]
+    br2.send_skill.side_effect = _send_skill2
+    seen2: list[tuple[str, str]] = []
+    stu2 = mock.MagicMock()
+    stu2.decide.side_effect = lambda st, fog, goals, **kw: mock.MagicMock(
+        goal="GO_RIGHT" if (st["drawn_room"] == 19 and "GO_RIGHT" in goals) else (
+            "PRESS_BUTTON" if (st["drawn_room"] == 14 and st["kid"]["row"] == 0 and "PRESS_BUTTON" in goals) else (
+                "GO_DOWN" if "GO_DOWN" in goals else next(iter(goals))
+            )
+        ),
+        confidence=0.9, latency_ms=1.0, margin=0.9,
+        probs={g: 0.5 for g in goals},
+    )
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary2 = run_episode(
+          br2, client=None, max_turns=8, use_quicksave=False,
+          student_policy=stu2, student_margin=0.0, student_temperature=0.0,
+          on_goal_selected=lambda g, sk, pr, c, l: seen2.append((g, sk)),
+      )
+    self.assertTrue(summary2["cleared"])
+    self.assertEqual(seen2[-1], ("GO_LEFT", "blind_sprint"))
+
 
 if __name__ == "__main__":
   absltest.main()

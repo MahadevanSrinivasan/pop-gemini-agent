@@ -345,7 +345,15 @@ class SimpleFogMap:
     start_row = kr if isinstance(kr, int) and 0 <= kr < 3 else None
     g_set = set(self.guard_rooms) if not sword else set()
     row_paths, _ = self._bfs_row_paths(room, not sword, start_row=start_row)
-    ordered_rows = sorted(row_paths.items(), key=lambda x: (len(x[1]), x[0][0], x[0][1]))
+    ordered_rows = sorted(
+        row_paths.items(),
+        key=lambda x: (
+            len(x[1]),
+            0 if (start_row is not None and x[0] == (room, start_row)) else 1,
+            x[0][0],
+            x[0][1],
+        ),
+    )
     for (rm, r), p in ordered_rows:
       info = self.rooms[rm]
       if not sword and any(sr == r for sr, _ in info.get("swords", ())):
@@ -365,6 +373,7 @@ class SimpleFogMap:
         if info.get("guard_alive") and (gr is None or gr == r):
           return p[0][0].upper() if p else ""
     cur = self.rooms[room]
+    row_order = [start_row] + [r for r in range(3) if r != start_row] if start_row is not None else [0, 1, 2]
     for d, ek, gc in (("left", "left_edge_col", 0), ("right", "right_edge_col", 9)):
       dst = int(cur["room_links"].get(d, 0) or 0)
       if dst <= 0 or dst in g_set:
@@ -376,7 +385,7 @@ class SimpleFogMap:
       if any(
           r in open_rows and (room, r) in row_paths
           and ((r < len(edge_str) and edge_str[r] == "O") or any(gr == r and gc_ == gc and o for gr, gc_, o in cur.get("non_exit_gates", ())))
-          for r in range(3)
+          for r in row_order
       ):
         return d.upper()
     for (rm, r), p in ordered_rows:
@@ -581,6 +590,13 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
         adj_c = 0 <= lc_i + dc_j < 10 and grid[u_rc[0]][lc_i + dc_j] == "c"
         if gd <= 1:
           return None
+        if gd == 2:
+          g_dir = str(g.get("dir", ""))
+          facing_kid = (grc[1] > lc_i and g_dir == "L") or (grc[1] < lc_i and g_dir == "R")
+          gx_i = int(g.get("x", 0) or 0)
+          land_edge_x = 58 + lc_i * 14 + (13 if dch_i == "R" else 0)
+          if facing_kid and (gx_i <= 0 or abs(gx_i - land_edge_x) <= 24):
+            return None
         if gd <= 3:
           return base_cost + 12 + (6 if adj_c else 0)
     return base_cost
@@ -674,6 +690,7 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
         if r in (0, 1) and (walk(r + 1, pc) or (bool(state.get("have_sword")) and (r + 1, pc) == grc)): _rel(u, du, (r + 1, pc), 4, "skill", ("safe_hang_drop", {"dir": dch}))
         elif r == 0 and grid[1][pc] == "_" and walk(2, pc): _rel(u, du, (2, pc), 4 if feather_active else 8, "skill", ("safe_hang_drop", {"dir": dch}))
         elif r == 0 and grid[1][pc] == "_" and grid[2][pc] == "_" and walk(2, c): _rel(u, du, (2, c), 10, "skill", ("safe_hang_drop", {"dir": dch}))
+        elif r == 1 and grid[2][pc] == "_" and walk(2, c): _rel(u, du, (2, c), 10, "skill", ("safe_hang_drop", {"dir": dch}))
         elif r == 2 and (can_x(2, "down") or (shadow_in_room and down_rm == 0 and (room, 2, "down") not in blk)) and ((feather_active and (len(blw) <= pc or blw[pc] not in ("s", "W", "G"))) or (len(blw) > pc and (blw[pc] in (_LEDGE - {"L"}) or (blw[pc] == "_" and (not (len(d_r1) > pc and d_r1[pc] in ("_", "s")) or (len(d_r2) > pc and d_r2[pc] not in ("_", "s", "W")))))) or (shadow_in_room and not d_r1 and (len(blw) <= pc or blw[pc] == "_"))):
           if len(blw) <= pc or blw[pc] == "_":
             dcost = 4 if feather_active else (14 if (len(d_r1) > pc and d_r1[pc] in ("_", "s")) else 10)
@@ -776,10 +793,33 @@ def next_step(state: Mapping[str, Any], goal: str, fog: SimpleFogMap | None = No
     return flee[1], flee[2]
   if goal not in t: raise ValueError(f"Goal {goal!r} is unreachable.")
   steps, i = _path(prev, start, t[goal][0]), 0
-  if goal == "FIGHT_GUARD" and state.get("have_sword") and grc is not None and grc[0] == start[0] and all(s[0] == "walk" for s in steps): return ("fight_guard", {"max_sec": 25.0})
+  def _has_chomper(path_steps: Sequence[tuple[Any, ...]]) -> int | None:
+    grid_rows = [str(rw) for rw in state.get("grid", ())]
+    for idx, s in enumerate(path_steps):
+      rc = s[1]
+      if isinstance(rc, tuple) and 0 <= rc[0] < len(grid_rows) and 0 <= rc[1] < len(grid_rows[rc[0]]) and grid_rows[rc[0]][rc[1]] == "c":
+        return idx
+    return None
+  if goal == "FIGHT_GUARD" and state.get("have_sword") and grc is not None and grc[0] == start[0] and all(s[0] == "walk" for s in steps):
+    c_idx = _has_chomper(steps)
+    if c_idx is None:
+      return ("fight_guard", {"max_sec": 25.0})
+    grid_rows = [str(rw) for rw in state.get("grid", ())]
+    end_c = c_idx
+    while end_c + 1 < len(steps):
+      rc = steps[end_c + 1][1]
+      if isinstance(rc, tuple) and 0 <= rc[0] < len(grid_rows) and 0 <= rc[1] < len(grid_rows[rc[0]]) and grid_rows[rc[0]][rc[1]] == "c":
+        end_c += 1
+      else:
+        break
+    after_c = steps[end_c + 1][1][1] if end_c + 1 < len(steps) else steps[end_c][1][1]
+    return ("walk_to", {"col": after_c})
   while i < len(steps) and steps[i][0] == "walk": i += 1
   if not steps or i == len(steps):
     col = start[1] if not steps else steps[i - 1][1][1]
+    c_idx = _has_chomper(steps) if goal == "FIGHT_GUARD" else None
+    if c_idx is not None:
+      return ("walk_to", {"col": steps[c_idx + 1][1][1] if c_idx + 1 < len(steps) else col})
     return ("pickup", {}) if goal == "PICKUP_SWORD" and not steps else (("drink_potion", {"col": col}) if goal == "DRINK_POTION" else (("enter_exit_door", {"col": col}) if goal == "ENTER_EXIT_DOOR" else (("fight_guard", {"max_sec": 25.0}) if goal == "FIGHT_GUARD" else ("walk_to", {"col": col}))))
   if i > 0: return ("walk_to", dict(steps[i][2])) if steps[i][0] == "walk_exit" else ("walk_to", {"col": steps[i - 1][1][1]})
   return ("walk_to", dict(steps[0][2])) if steps[0][0] in ("walk_exit", "loose_drop") else (steps[0][2][0], dict(steps[0][2][1]))
@@ -1262,7 +1302,16 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
             goals = {k: v for k, v in goals.items() if k != drop_g}
       used_s0, blocked_goals_rm = False, tuple(sorted({g for (brm, g) in blk_g if brm == rm} | {g for g in goals if fog.failed_goals.get((rm, kid_row, g), 0) >= 2}))
       goal_probs: dict[str, float] = {}
-      if sprint_steps > 0 and len(goals) > 1 and (rec_dir := fog.recommended_exit_dir(st, entered_from)) in ("LEFT", "RIGHT") and f"GO_{rec_dir}" in goals and not (len(tr) >= 2 and int(st.get("room_links", {}).get(rec_dir.lower(), 0) or 0) == tr[-2]):
+      rec_dir = fog.recommended_exit_dir(st, entered_from) if (sprint_steps > 0 and len(goals) > 1) else ""
+      rec_dst = int(st.get("room_links", {}).get(rec_dir.lower(), 0) or 0) if rec_dir in ("LEFT", "RIGHT") else 0
+      rec_is_closed_gate = rec_dst in fog.rooms and (
+          any("G" in str(fog.rooms[rec_dst].get(ek, "")) for ek in ("left_edge_col", "right_edge_col"))
+          or any(not o for _, _, o in fog.rooms[rec_dst].get("non_exit_gates", ()))
+          or any("G" in str(rw) for rw in fog.rooms[rec_dst].get("grid", ()))
+      )
+      down_dst = int(st.get("room_links", {}).get("down", 0) or 0)
+      unvis_down_cur = "GO_DOWN" in goals and down_dst > 0 and down_dst not in fog.rooms and kid_row in fog.open_exit_rows(rm, "down") and not rec_is_closed_gate
+      if sprint_steps > 0 and len(goals) > 1 and not unvis_down_cur and rec_dir in ("LEFT", "RIGHT") and f"GO_{rec_dir}" in goals and not (len(tr) >= 2 and rec_dst == tr[-2]):
         goal, conf, lat, calls = f"GO_{rec_dir}", 1.0, 0.0, 0
         goal_probs = {goal: 1.0}
       else:
