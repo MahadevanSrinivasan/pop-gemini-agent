@@ -4,7 +4,7 @@ from pathlib import Path; from typing import Any; from absl import app, flags, l
 from pop_agent.distill_features import TraceLogger, extract_candidate_features, extract_grid_tensor
 from pop_agent.local_student import LocalStudentPolicy
 from pop_agent.pi_client import PiBridgeClient; from pop_agent.recorder import BackgroundFrameRecorder, finalize_video
-_DIRS, _LEDGE = ("left", "right", "up", "down"), frozenset(".TPBbLDpSt+H-~EOc")
+_DIRS, _LEDGE = ("left", "right", "up", "down"), frozenset(".TPBbLDpSt+HF-~EOc")
 _EXITS = (("GO_LEFT", "left"), ("GO_RIGHT", "right"), ("GO_UP", "up"), ("GO_DOWN", "down"))
 _INST = "Select the best room goal from fog_of_war, target_exit_dir, and history. Pick up S unarmed, drink H/+ when available, press B for gates/exit_doors, fight guards only armed, enter open exit_door."
 _tiles = lambda st, cs: [(r, c) for r, rw in enumerate(st.get("grid", [])) for c, ch in enumerate(str(rw)) if ch in cs]
@@ -134,7 +134,15 @@ class SimpleFogMap:
     if r in (1, 2) and 0 <= r - 1 < len(grid) and len(grid) > r:
       row_up, row_cur = grid[r - 1], grid[r]
       w_up = len(row_up)
-      if any(
+      le_s = str(info.get("left_edge_col", ""))
+      re_s = str(info.get("right_edge_col", ""))
+      border_up = any(
+          len(row_up) > ec and len(row_cur) > ec
+          and row_up[ec] == "_" and row_cur[ec] not in ("_", "s", "W", "G")
+          and len(es_s) > r - 1 and es_s[r - 1] in _LEDGE
+          for ec, es_s in ((0, le_s), (9, re_s))
+      )
+      if border_up or any(
           row_up[c] == "_"
           and any(
               0 <= c + dx < w_up
@@ -450,24 +458,28 @@ def _walkable_fn(state: Mapping[str, Any], grc: tuple[int, int] | None) -> Calla
 def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[Any, int], dict[Any, tuple[Any, str, Any]], tuple[int, int] | None, tuple[int, int]]:
   kid, grid, g, room = state.get("kid", {}), [str(r) for r in state.get("grid", [])], state.get("guard", {}), int(state.get("drawn_room", 0) or 0)
   kr, kc, kx = kid.get("row"), kid.get("col"), int(kid.get("x", 0) or 0)
-  if isinstance(kr, int) and isinstance(kc, int) and 0 <= kr < len(grid) and 0 < kx < 210 and ((kc <= 1 and kx >= 140) or (kc >= 8 and kx < 100) or (0 <= kc < len(grid[kr]) and grid[kr][kc] in ("W", "G"))): kc = min(10 if kc >= 8 and kx >= 198 else 9, max(-1 if kx < 58 else 0, (kx - 58) // 14))
+  if isinstance(kr, int) and isinstance(kc, int) and 0 <= kr < len(grid) and 0 < kx < 210 and ((kc <= 1 and kx >= 140) or (kc >= 8 and kx < 100) or (0 <= kc < len(grid[kr]) and grid[kr][kc] == "W")): kc = min(10 if kc >= 8 and kx >= 198 else 9, max(-1 if kx < 58 else 0, (kx - 58) // 14))
   if not isinstance(kr, int) or not isinstance(kc, int) or not (0 <= kr < len(grid) and -1 <= kc <= 10): return {}, {}, None, (-1, -1)
   grc = (g["row"], min(9, max(0, (int(g["x"]) - 58) // 14)) if (g["col"] < 0 or g["col"] >= 10) and isinstance(g.get("x"), int) and int(g["x"]) > 0 else g["col"]) if _guard_live(g) and int(g.get("room", 0) or 0) == room and isinstance(g.get("row"), int) and isinstance(g.get("col"), int) else None
   start, walk, links = (kr, kc), _walkable_fn(state, grc), state.get("room_links", {})
   le, re, abv, blw = str(state.get("left_edge_col", "")), str(state.get("right_edge_col", "")), str(state.get("above_bottom_row", "")), str(state.get("below_top_row", ""))
   unarmed_g, blk = (set(fog.guard_rooms) if fog and not state.get("have_sword") else set()), (set(fog.blocked_exits) if fog else set())
   d_info = fog.rooms.get(int(links.get("down", 0) or 0)) if fog else None; d_g = d_info.get("grid", []) if d_info else []; d_r1, d_r2 = (str(d_g[1]) if len(d_g) > 1 else ""), (str(d_g[2]) if len(d_g) > 2 else "")
+  feather_active = int(state.get("is_feather_fall", 0) or 0) > 0
   def _dead_row(dst: int, ri: int, d: str, check_alt: bool = True) -> bool:
     if not fog or dst not in fog.rooms or d not in ("left", "right"): return False
     inf = fog.rooms[dst]; dg, ic, stp = inf.get("grid", []), 9 if d == "left" else 0, -1 if d == "left" else 1
     if ri >= len(dg) or ic >= len(dg[ri]): return False
     ab = str(inf.get("above_bottom_row", "")) if ri == 0 and int(inf["room_links"].get("up", 0) or 0) > 0 else ""
-    stop = next((c for c in range(ic, -1 if d == "left" else 10, stp) if dg[ri][c] in ("W", "G", "_", "s", "S", "E") or (dg[ri][c] == "B" and (dst, ri, c) not in fog.pressed_buttons) or (ri > 0 and dg[ri - 1][c] == "_") or (c < len(ab) and ab[c] == "_")), -1)
+    stop = next((c for c in range(ic, -1 if d == "left" else 10, stp) if dg[ri][c] in ("W", "G", "_", "s", "S", "E", "H") or (dg[ri][c] == "F" and not feather_active) or (dg[ri][c] == "B" and (dst, ri, c) not in fog.pressed_buttons) or (ri > 0 and dg[ri - 1][c] == "_") or (c < len(ab) and ab[c] == "_")), -1)
     if not (0 <= stop < 10): return False
     if dg[ri][stop] == "W":
       return ri == 0 or (dg[ri - 1][stop] != "_" and not (0 <= stop - stp < 10 and dg[ri - 1][stop - stp] in ("_", "L") and dg[ri - 1][stop] not in ("_", "s", "W", "G")))
     if dg[ri][stop] != "_" or not all(0 <= stop + k * stp < 10 and dg[ri][stop + k * stp] in ("_", "s") for k in range(4)): return False
-    if ri == 2: return True
+    if ri == 2:
+      if feather_active and int(inf["room_links"].get("down", 0) or 0) > 0 and not any(0 <= stop + k * stp < 10 and dg[ri][stop + k * stp] == "s" for k in range(4)):
+        return False
+      return True
     edge_d = str(inf.get(f"{d}_edge_col", ""))
     if stop + 4 * stp in (-1, 10) and 0 <= stop - stp < 10 and dg[ri][stop - stp] == "L" and int(inf["room_links"].get(d, 0) or 0) > 0 and (len(edge_d) <= ri or edge_d[ri] != "W"):
       return False
@@ -491,7 +503,7 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
     lo = hi = land_c
     while lo > 0 and ug[2][lo - 1] not in ("_", "s", "W", "G"): lo -= 1
     while hi + 1 < len(ug[2]) and ug[2][hi + 1] not in ("_", "s", "W", "G"): hi += 1
-    if any(ug[2][ci] in "BSH+E" for ci in range(lo, hi + 1)): return False
+    if any(ug[2][ci] in "BSH+FE" for ci in range(lo, hi + 1)): return False
     if ui.get("guard_alive") and (ui.get("guard_rc") or (None,))[0] == 2: return False
     ule, ure, ulinks = str(ui.get("left_edge_col", "")), str(ui.get("right_edge_col", "")), ui.get("room_links", {})
     if lo == 0 and int(ulinks.get("left", 0) or 0) > 0 and (len(ule) <= 2 or ule[2] not in ("W", "G", "_", "s")): return False
@@ -504,6 +516,9 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
     return True
   pressed_btns = fog.pressed_buttons if fog is not None else set()
   down_rm = int(links.get("down", 0) or 0)
+  shadow_in_room = grc is not None and int(g.get("charid", 0) or 0) == 1
+  closed_g_rc = {(int(gt["row"]), int(gt["col"])) for gt in state.get("gates", ()) if gt.get("type") != "exit_door" and not gt.get("is_open")}
+  open_g_rc = {(int(gt["row"]), int(gt["col"])) for gt in state.get("gates", ()) if gt.get("is_open")}
   def _blw_segment_btn(col_p: int) -> tuple[bool, bool]:
     if not (0 <= col_p < len(blw)) or blw[col_p] in ("_", "s", "W", "G"):
       return False, False
@@ -520,9 +535,41 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
   can_x = lambda ri, d: (dst := int(links.get(d, 0) or 0)) > 0 and dst not in unarmed_g and (room, ri, d) not in blk and not (d == "left" and len(le) > ri and le[ri] == "t") and not (d == "right" and ri < len(grid) and len(grid[ri]) > 9 and grid[ri][9] == "t") and not _dead_row(dst, ri, d)
   e_ok = lambda es, row, req=False: (len(es) > row or not req) if (len(es) <= row or es[row] not in ("_", "s", "W", "G")) else (not req and es[row] == "_" and len(es) > row + 1 and es[row + 1] in (_LEDGE - {"L"}))
   dist: dict[Any, int] = {start: 0}; prev: dict[Any, tuple[Any, str, Any]] = {}; seq, heap = 0, [(0, 0, start)]
+  def _tried_exit_with_untried_isolated_row(r_exit: int, ed: str) -> bool:
+    if fog is None or ed not in ("left", "right"):
+      return False
+    dst_rm = int(links.get(ed, 0) or 0)
+    if dst_rm <= 0 or dst_rm not in fog.rooms:
+      return False
+    known_from_dst = (room, r_exit, ed) in fog.transitions or (
+        r_exit == start[0]
+        and any(
+            tk[0] == dst_rm and tv.get("dst_rm") == room and tv.get("dst_row") == r_exit
+            for tk, tv in fog.transitions.items()
+        )
+    )
+    if not known_from_dst:
+      return False
+    dg_dst = fog.rooms[dst_rm].get("grid", ())
+    if len(dg_dst) < 3:
+      return False
+    es = le if ed == "left" else re
+    ec = 0 if ed == "left" else 9
+    for r_alt in range(len(grid)):
+      if r_alt == r_exit or (room, r_alt, ed) in fog.transitions or (room, r_alt, ed) in blk:
+        continue
+      if len(es) > r_alt and es[r_alt] in ("W", "G", "s", "t"):
+        continue
+      if len(grid[r_alt]) <= ec or grid[r_alt][ec] in ("_", "s", "W", "G"):
+        continue
+      lo_r, hi_r = min(r_exit, r_alt), max(r_exit, r_alt)
+      if all("_" not in str(dg_dst[rm_i]) and "L" not in str(dg_dst[rm_i]) for rm_i in range(lo_r, hi_r)):
+        return True
+    return False
   def _rel(u: Any, du: int, v: Any, cost: int, kind: str, pl: Any) -> None:
     nonlocal seq
-    nc = du + cost + (24 if isinstance(v, tuple) and 0 <= v[0] < len(grid) and 0 <= v[1] < len(grid[v[0]]) and grid[v[0]][v[1]] == "b" else 0)
+    extra = 60 if (isinstance(v, str) and v.startswith("GO_") and isinstance(u, tuple) and _tried_exit_with_untried_isolated_row(u[0], v[3:].lower())) else 0
+    nc = du + cost + extra + (24 if isinstance(v, tuple) and 0 <= v[0] < len(grid) and 0 <= v[1] < len(grid[v[0]]) and grid[v[0]][v[1]] == "b" else 0)
     if nc < dist.get(v, 10**9): dist[v], prev[v] = nc, (u, kind, pl); seq += 1; heapq.heappush(heap, (nc, seq, v))
   def _jump_ok_and_cost(u_rc: tuple[int, int], lc_i: int, dch_i: str, base_cost: int) -> int | None:
     if grc is not None and grc[0] == u_rc[0] and not walk(u_rc[0], u_rc[1] + (-1 if dch_i == "L" else 1)):
@@ -555,30 +602,48 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
       elif r in (0, 1) and grid[r][ic] == "_" and walk(r + 1, ic) and (len(es) <= r or es[r] != "G"): _rel(u, du, (r + 1, ic), 4, "skill", ("safe_hang_drop", {"dir": "R" if c == -1 else "L"}))
       continue
     for dc, dch, ed, es, cc, ec in ((-1, "L", "left", le, -1, 0), (1, "R", "right", re, 10, 9)):
+      if dc == 1 and 0 <= c < 10 and ((r, c) in closed_g_rc or (grid[r][c] == "G" and (r, c) not in open_g_rc)):
+        continue
       if 0 <= c + dc < 10 and walk(r, c + dc): _rel(u, du, (r, c + dc), 1, "walk", None)
       if c == ec and can_x(r, ed) and (e_ok(es, r) or grid[r][ec] == "O") and grid[r][ec] not in ("_", "s", "W", "G"): _rel(u, du, f"GO_{ed.upper()}", 1, "walk_exit", {"col": cc})
       if 0 <= c + dc < 10 and grid[r][c + dc] in ("_", "s", "L", "b") and not (grid[r][c + dc] == "b" and 0 <= c + 3 * dc < 10 and grid[r][c + 3 * dc] in ("_", "s", "L")): _relj(u, du, c + 2 * dc, cc, ed, es, 18 if (0 <= c + 3 * dc < 10 and grid[r][c + 3 * dc] in ("s", "b")) else 4, "standing_jump", dch)
       if 0 <= c + 2 * dc < 10 and grid[r][c + dc] in ("_", "L", "b") and grid[r][c + 2 * dc] in ("_", "L", "b"): _relj(u, du, c + 3 * dc, cc, ed, es, 4, "standing_jump", dch)
-      if c == ec and can_x(r, ed) and len(es) > r and es[r] in ("_", "L") and fog is not None and (dst_rm := int(links.get(ed, 0) or 0)) in fog.rooms:
-        dg_dst = fog.rooms[dst_rm].get("grid", ())
-        if r < len(dg_dst) and len(dg_dst[r]) == 10:
-          c1, c2 = (8, 7) if ed == "left" else (1, 2)
-          if dg_dst[r][c1] not in ("_", "s", "W", "G") or (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] not in ("_", "s", "W", "G")):
-            _rel(u, du, f"GO_{ed.upper()}", 5, "skill", ("standing_jump", {"dir": dch}))
-      if c == ec - 2 * dc and (walk(r, c) or u == start) and walk(r, c + dc) and grid[r][c + dc] != "c" and walk(r, c + 2 * dc) and grid[r][c + 2 * dc] != "c" and can_x(r, ed) and len(es) > r and es[r] in ("_", "L") and fog is not None and (dst_rm := int(links.get(ed, 0) or 0)) in fog.rooms:
-        dg_dst = fog.rooms[dst_rm].get("grid", ())
-        if r < len(dg_dst) and len(dg_dst[r]) == 10:
-          c1, c2, c3 = (8, 7, 6) if ed == "left" else (1, 2, 3)
-          if (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] not in ("_", "s", "W", "G")) or (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] in ("_", "L") and dg_dst[r][c3] not in ("_", "s", "W", "G")):
-            _rel(u, du, f"GO_{ed.upper()}", 4, "skill", ("running_jump", {"dir": dch}))
+      if c == ec - dc and grid[r][ec] in ("_", "L", "b") and can_x(r, ed) and len(es) > r and es[r] in ("_", "L", "b"):
+        dst_rm = int(links.get(ed, 0) or 0)
+        lc_dst = 8 if ed == "left" else 1
+        if fog is not None and dst_rm in fog.rooms:
+          dg_dst = fog.rooms[dst_rm].get("grid", ())
+          if r < len(dg_dst) and len(dg_dst[r]) == 10 and dg_dst[r][lc_dst] not in ("_", "s", "W", "G"):
+            _rel(u, du, f"GO_{ed.upper()}", 6, "skill", ("standing_jump", {"dir": dch}))
+      if c == ec and can_x(r, ed) and len(es) > r and es[r] in ("_", "L"):
+        dst_rm = int(links.get(ed, 0) or 0)
+        if fog is not None and dst_rm in fog.rooms:
+          dg_dst = fog.rooms[dst_rm].get("grid", ())
+          if r < len(dg_dst) and len(dg_dst[r]) == 10:
+            c1, c2 = (8, 7) if ed == "left" else (1, 2)
+            if dg_dst[r][c1] not in ("_", "s", "W", "G") or (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] not in ("_", "s", "W", "G")):
+              _rel(u, du, f"GO_{ed.upper()}", 5, "skill", ("standing_jump", {"dir": dch}))
+        elif fog is not None and dst_rm > 0 and dst_rm not in fog.rooms and grid[r][ec] not in ("_", "s", "W", "G") and not (r < 2 and len(es) > r + 1 and es[r + 1] in (_LEDGE - {"L"})) and not (0 <= ec - 2 * dc < 10 and walk(r, ec - dc) and walk(r, ec - 2 * dc)):
+          _rel(u, du, f"GO_{ed.upper()}", 10, "skill", ("standing_jump", {"dir": dch}))
+      if c == ec - 2 * dc and (walk(r, c) or u == start) and walk(r, c + dc) and grid[r][c + dc] != "c" and walk(r, c + 2 * dc) and grid[r][c + 2 * dc] != "c" and can_x(r, ed) and len(es) > r and es[r] in ("_", "L"):
+        dst_rm = int(links.get(ed, 0) or 0)
+        if fog is not None and dst_rm in fog.rooms:
+          dg_dst = fog.rooms[dst_rm].get("grid", ())
+          if r < len(dg_dst) and len(dg_dst[r]) == 10:
+            c1, c2, c3 = (8, 7, 6) if ed == "left" else (1, 2, 3)
+            if (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] not in ("_", "s", "W", "G")) or (dg_dst[r][c1] in ("_", "L") and dg_dst[r][c2] in ("_", "L") and dg_dst[r][c3] not in ("_", "s", "W", "G")):
+              _rel(u, du, f"GO_{ed.upper()}", 4, "skill", ("running_jump", {"dir": dch}))
+        elif fog is not None and dst_rm > 0 and dst_rm not in fog.rooms and grid[r][ec] not in ("_", "s", "W", "G") and not (r < 2 and len(es) > r + 1 and es[r + 1] in (_LEDGE - {"L"})):
+          _rel(u, du, f"GO_{ed.upper()}", 8, "skill", ("running_jump", {"dir": dch}))
       if (walk(r, c) or u == start) and 0 <= c - dc < 10 and walk(r, c - dc):
+        has_r3 = 0 <= c - 2 * dc < 10 and walk(r, c - 2 * dc) and all(grid[r][c - k * dc] not in ("O", "G") for k in (0, 1, 2))
         rjc = 8 if ((0 <= (bc := c - 3 * dc) < 10 and grid[r][bc] in ("W", "G")) or (bc in (-1, 10) and len(es_b := le if bc == -1 else re) > r and es_b[r] in ("W", "G", "_", "s"))) else 5
         for w in (2, 3, 4):
           span = [c + k * dc for k in range(1, w + 1)]
           has_m = w in (2, 3) and all(0 <= sc < 10 for sc in span) and any(grid[r][sc] == "M" for sc in span)
           has_b = (w == 4 and any(0 <= c + j * dc < 10 and grid[r][c + j * dc] == "b" for j in (2, 3, 4))) or (w == 3 and all(0 <= sc < 10 for sc in span) and grid[r][c + dc] == "b" and grid[r][c + 3 * dc] in ("_", "s", "L"))
-          if (w in (2, 3) or has_b) and all(0 <= sc < 10 and (grid[r][sc] in ("_", "s", "L", "b") or (has_m and (grid[r][sc] == "M" or walk(r, sc))) or (k > 1 and has_b and walk(r, sc))) for k, sc in enumerate(span, 1)):
-            _relj(u, du, c + (w + 1) * dc, cc, ed, es, rjc, "running_jump", dch)
+          if (w in (2, 3) or has_b or (w == 4 and has_r3)) and all(0 <= sc < 10 and (grid[r][sc] in ("_", "s", "L", "b") or (has_m and (grid[r][sc] == "M" or walk(r, sc))) or (k > 1 and has_b and walk(r, sc))) for k, sc in enumerate(span, 1)):
+            _relj(u, du, c + (w + 1) * dc, cc, ed, es, 8 if (w == 4 and not has_b) else rjc, "running_jump", dch)
             if has_m and r < 2 and 0 <= (lc := c + (w + 1) * dc) < 10 and grid[r][lc] == "_" and walk(r + 1, lc):
               _rel(u, du, (r + 1, lc), rjc, "skill", ("running_jump", {"dir": dch}))
         if r < 2 and 0 <= c + 4 * dc < 10 and all(grid[r][c + k * dc] == "_" for k in (1, 2, 3)) and grid[r + 1][c + dc] == "_" and grid[r + 1][c + 2 * dc] == "_" and walk(r + 1, c + 3 * dc) and walk(r + 1, c + 4 * dc): _rel(u, du, (r + 1, c + 3 * dc), 6, "skill", ("standing_jump", {"dir": dch}))
@@ -586,11 +651,12 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
         for rb in (2, 3, 4):
           if 0 <= (c_edge := c + rb * dc) < 10 and all(walk(r, c + k * dc) and grid[r][c + k * dc] != "c" for k in range(1, rb + 1)):
             if rb <= 3:
-              for w in (2, 3):
+              rw_no_gate = rb >= 2 and all(grid[r][c_edge - k * dc] not in ("O", "G") for k in (0, 1, 2))
+              for w in (2, 3, 4):
                 span_e = [c_edge + k * dc for k in range(1, w + 1)]
-                has_me = all(0 <= sc < 10 for sc in span_e) and any(grid[r][sc] == "M" for sc in span_e)
-                if (w == 3 or has_me) and all(0 <= sc < 10 and (grid[r][sc] in ("_", "s", "L", "b") or (has_me and (grid[r][sc] == "M" or walk(r, sc)))) for sc in span_e):
-                  _relj(u, du, c_edge + (w + 1) * dc, cc, ed, es, 4, "running_jump", dch)
+                has_me = w in (2, 3) and all(0 <= sc < 10 for sc in span_e) and any(grid[r][sc] == "M" for sc in span_e)
+                if (w == 3 or (w == 4 and rw_no_gate) or has_me) and all(0 <= sc < 10 and (grid[r][sc] in ("_", "s", "L", "b") or (has_me and (grid[r][sc] == "M" or walk(r, sc)))) for sc in span_e):
+                  _relj(u, du, c_edge + (w + 1) * dc, cc, ed, es, 8 if w == 4 else 4, "running_jump", dch)
                   if has_me and r < 2 and 0 <= (lc := c_edge + (w + 1) * dc) < 10 and grid[r][lc] == "_" and walk(r + 1, lc):
                     _rel(u, du, (r + 1, lc), 4, "skill", ("running_jump", {"dir": dch}))
             if 0 <= c_edge + dc < 10 and grid[r][c_edge + dc] == "L" and all(0 <= c_edge + (k + 1) * dc < 10 and grid[r][c_edge + (k + 1) * dc] in ("_", "s", "L", "b") for k in range(1, 5)):
@@ -604,18 +670,19 @@ def _dijkstra(state: Mapping[str, Any], fog: SimpleFogMap | None) -> tuple[dict[
       if r == 0 and can_x(0, "up") and len(abv) > c:
         if abv[c] in ("_", "L") and 0 <= c + dc < len(abv) and abv[c + dc] in _LEDGE and not _up_pocket_dead(c + dc): _rel(u, du, "GO_UP", 4, "skill", ("climb_ledge", {"dir": dch}))
         elif abv[c] in _LEDGE and 0 <= c - dc < len(abv) and abv[c - dc] in ("_", "L") and not walk(0, c - dc) and not _up_pocket_dead(c): _rel(u, du, "GO_UP", 4, "skill", ("climb_ledge", {"dir": dch}))
-      if 0 <= (pc := c + dc) < 10 and grid[r][pc] == "_" and (fog is None or (room, r, f"safe_hang_drop_{dch}") not in fog.fatal_pits):
+      if 0 <= (pc := c + dc) < 10 and grid[r][pc] == "_" and (feather_active or fog is None or (room, r, f"safe_hang_drop_{dch}") not in fog.fatal_pits):
         if r in (0, 1) and (walk(r + 1, pc) or (bool(state.get("have_sword")) and (r + 1, pc) == grc)): _rel(u, du, (r + 1, pc), 4, "skill", ("safe_hang_drop", {"dir": dch}))
-        elif r == 0 and grid[1][pc] == "_" and walk(2, pc): _rel(u, du, (2, pc), 8, "skill", ("safe_hang_drop", {"dir": dch}))
-        elif r == 2 and can_x(2, "down") and len(blw) > pc and (blw[pc] in (_LEDGE - {"L"}) or (blw[pc] == "_" and (not (len(d_r1) > pc and d_r1[pc] in ("_", "s")) or (len(d_r2) > pc and d_r2[pc] not in ("_", "s", "W"))))):
-          if blw[pc] == "_":
-            dcost = 14 if (len(d_r1) > pc and d_r1[pc] in ("_", "s")) else 10
+        elif r == 0 and grid[1][pc] == "_" and walk(2, pc): _rel(u, du, (2, pc), 4 if feather_active else 8, "skill", ("safe_hang_drop", {"dir": dch}))
+        elif r == 0 and grid[1][pc] == "_" and grid[2][pc] == "_" and walk(2, c): _rel(u, du, (2, c), 10, "skill", ("safe_hang_drop", {"dir": dch}))
+        elif r == 2 and (can_x(2, "down") or (shadow_in_room and down_rm == 0 and (room, 2, "down") not in blk)) and ((feather_active and (len(blw) <= pc or blw[pc] not in ("s", "W", "G"))) or (len(blw) > pc and (blw[pc] in (_LEDGE - {"L"}) or (blw[pc] == "_" and (not (len(d_r1) > pc and d_r1[pc] in ("_", "s")) or (len(d_r2) > pc and d_r2[pc] not in ("_", "s", "W")))))) or (shadow_in_room and not d_r1 and (len(blw) <= pc or blw[pc] == "_"))):
+          if len(blw) <= pc or blw[pc] == "_":
+            dcost = 4 if feather_active else (14 if (len(d_r1) > pc and d_r1[pc] in ("_", "s")) else 10)
           else:
             unp_b, dead_b = _blw_segment_btn(pc)
             dcost = 1 if unp_b else (20 if dead_b else (12 if has_any_blw_unpressed else 4))
           _rel(u, du, "GO_DOWN", dcost, "skill", ("safe_hang_drop", {"dir": dch}))
-        elif r == 1 and grid[2][pc] == "_" and can_x(2, "down") and (fog is None or (room, 2, f"safe_hang_drop_{dch}") not in fog.fatal_pits) and ((grid[2][c] == "_" and len(blw) > c and blw[c] in (_LEDGE - {"L"})) or (len(blw) > pc and (blw[pc] in (_LEDGE - {"L"}) or (blw[pc] == "_" and len(d_r1) > pc and d_r1[pc] not in ("_", "s", "W"))))): _rel(u, du, "GO_DOWN", 14, "skill", ("safe_hang_drop", {"dir": dch}))
-    for lc in (c, c - 1, c + 1): (0 <= lc < 10 and grid[r][lc] == "L" and ((r < 2 and walk(r + 1, lc) and _rel(u, du, (r + 1, lc), 6, "loose_drop", {"col": lc})) or (r == 2 and can_x(2, "down") and (len(blw) <= lc or blw[lc] != "s") and _rel(u, du, "GO_DOWN", 4, "loose_drop", {"col": lc}))))
+        elif r == 1 and grid[2][pc] == "_" and (can_x(2, "down") or (shadow_in_room and down_rm == 0 and (room, 2, "down") not in blk)) and (feather_active or fog is None or (room, 2, f"safe_hang_drop_{dch}") not in fog.fatal_pits) and ((feather_active and (len(blw) <= pc or blw[pc] not in ("s", "W", "G"))) or (grid[2][c] == "_" and len(blw) > c and blw[c] in (_LEDGE - {"L"})) or (len(blw) > pc and (blw[pc] in (_LEDGE - {"L"}) or (blw[pc] == "_" and len(d_r1) > pc and d_r1[pc] not in ("_", "s", "W")))) or (shadow_in_room and not d_r1 and (len(blw) <= pc or blw[pc] == "_"))): _rel(u, du, "GO_DOWN", 4 if feather_active else 14, "skill", ("safe_hang_drop", {"dir": dch}))
+    for lc in (c, c - 1, c + 1): (0 <= lc < 10 and grid[r][lc] == "L" and ((r < 2 and walk(r + 1, lc) and _rel(u, du, (r + 1, lc), 6, "loose_drop", {"col": lc})) or (r == 0 and grid[1][lc] == "_" and walk(2, lc) and _rel(u, du, (2, lc), 14, "loose_drop", {"col": lc})) or (r == 2 and can_x(2, "down") and (len(blw) <= lc or blw[lc] != "s") and _rel(u, du, "GO_DOWN", 4, "loose_drop", {"col": lc}))))
   return dist, prev, grc, start
 def _path(prev: Mapping[Any, tuple[Any, str, Any]], start: tuple[int, int], target: Any) -> list[tuple[str, Any, Any]]:
   steps: list[tuple[str, Any, Any]] = []
@@ -633,13 +700,27 @@ def _flee_and_targets(state: Mapping[str, Any], fog: SimpleFogMap | None, dist: 
       flee = (True, "walk_to", {"col": col}) if col != start[1] else next(((True, pl[0], dict(pl[1])) for _, (p, k, pl) in prev.items() if p == start and k == "skill" and pl[1].get("dir") == fdir), next(((False, pl[0], dict(pl[1])) for _, (p, k, pl) in prev.items() if p == start and k == "skill"), None))
   out: dict[str, tuple[Any, str]] = {g: (g, f"Exit {d} to rm{int(links.get(d, 0) or 0)}") for g, d in _EXITS if g in dist}
   ng = [g for g in state.get("gates", []) if g.get("type") != "exit_door"]; closed = (any(not g.get("is_open") for g in ng) if ng else any("G" in str(r) for r in state.get("grid", []))) or "G" in str(state.get("left_edge_col", "")) + str(state.get("right_edge_col", "")) or (bool(fog) and any(x[0] == room for x in fog.blocked_exits))
-  sup, pr = (set(fog.noop_buttons) if fog else set()) | (set() if closed or not fog else set(fog.pressed_buttons)), (set(fog.pressed_buttons) if fog else set())
+  closed_g_set = {(room, int(g.get("row", -1)), int(g.get("col", -1))) for g in ng if not g.get("is_open")} | {
+      (room, ri, -1 if ek == "left_edge_col" else 9)
+      for ek in ("left_edge_col", "right_edge_col")
+      for ri, ch in enumerate(str(state.get(ek, "")))
+      if ch == "G"
+  }
+  pr = set(fog.pressed_buttons) if fog else set()
+  linked_open_btns = {
+      b for b in pr
+      if fog and b in fog.button_gate_links
+      and any(gk[0] == room for gk in fog.button_gate_links[b])
+      and not any(gk in closed_g_set for gk in fog.button_gate_links[b])
+  }
+  sup = (set(fog.noop_buttons) if fog else set()) | (linked_open_btns if closed or not fog else pr)
   btns = [(r, c) for r, c in _tiles(state, "B") if (r, c) in dist and (room, r, c) not in sup]
   if btns: b = min(btns, key=lambda rc: ((room, rc[0], rc[1]) in pr, rc == start, dist[rc])); out["PRESS_BUTTON"] = (b, f"Press button r={b[0]} c={b[1]}")
   sw = [] if state.get("have_sword") else [rc for rc in _tiles(state, "S") if rc in dist]
   if sw: s = min(sw, key=lambda rc: dist[rc]); out["PICKUP_SWORD"] = (s, f"Standing ON sword at r={s[0]} c={s[1]}: pick up sword NOW!" if dist[s] == 0 else f"Pick up sword r={s[0]} c={s[1]}")
   hp, hpm = int(state.get("hitp_curr", 0) or 0), int(state.get("hitp_max", 0) or 0) or int(state.get("hitp_curr", 0) or 0)
-  if (pots := [(r, c) for r, c in _tiles(state, "H+") if (r, c) in dist and (str(state.get("grid", [])[r])[c] == "H" or r == start[0] or (hp < hpm and r - start[0] <= 1))]): pt = min(pots, key=lambda rc: (0 if str(state.get("grid", [])[rc[0]])[rc[1]] == "H" else 1, dist[rc])); out["DRINK_POTION"] = (pt, f"Drink potion r={pt[0]} c={pt[1]}")
+  ff_now = int(state.get("is_feather_fall", 0) or 0)
+  if (pots := [(r, c) for r, c in _tiles(state, "H+F") if (r, c) in dist and ((str(state.get("grid", [])[r])[c] == "F" and not ff_now) or str(state.get("grid", [])[r])[c] == "H" or (str(state.get("grid", [])[r])[c] == "+" and (r == start[0] or (hp < hpm and r - start[0] <= 1))))]): pt = min(pots, key=lambda rc: (0 if str(state.get("grid", [])[rc[0]])[rc[1]] == "H" else (1 if str(state.get("grid", [])[rc[0]])[rc[1]] == "F" else 2), dist[rc])); out["DRINK_POTION"] = (pt, f"Drink potion r={pt[0]} c={pt[1]}")
   if state.get("have_sword") and grc is not None:
     skel = int(state.get("guard", {}).get("charid", 0) or 0) == 4
     grid_rows = state.get("grid", ())
@@ -764,23 +845,78 @@ def _exec_step(bridge: Any, skill: str, kw: Mapping[str, Any], state: Mapping[st
       if (kid.get("dir") == d and (((kx - 58) % 14 >= 8) if d == "R" else ((kx - 58) % 14 <= 5))) or not ((nk := (bridge.send_macro(mac), time.sleep(0.35), bridge.get_state().get("kid", {}))[2]).get("col") == col and nk.get("row") == row and nk.get("alive", True)): break
       kid, kx = nk, int(nk.get("x", kx) or kx)
     bridge.send_events([{"key": "UP", "down": True}, {"sleep": 0.05}, {"key": key, "down": True}, {"sleep": 0.45}, {"key": key, "down": False}, {"key": "UP", "down": False}]); time.sleep(0.9); return "ok:jumped", False
-  if skill == "safe_hang_drop":
+  if skill == "safe_hang_drop" and int(state.get("is_feather_fall", 0) or 0) <= 0:
     grid, blw, row, col, kx, d = state.get("grid", []), str(state.get("below_top_row", "")), int(kid.get("row", 0)), int(kid.get("col", 0)), int(kid.get("x", 0) or 0), kw.get("dir", "R"); dc, key = (-1, "LEFT") if d == "L" else (1, "RIGHT"); pc = col + dc
     at_edge, down_vis = (col >= 8 and kx < 100) or (col <= 1 and kx >= 140), (fog is not None and int(state.get("room_links", {}).get("down", 0) or 0) in fog.rooms)
     vis_1s = row in (0, 1) and 0 <= col < 10 and 0 <= pc < 10 and row + 1 < len(grid) and str(grid[row])[pc] == "_" and str(grid[row + 1])[pc] not in ("_", "s", "L", "W", "G") and not (0 <= pc + dc < 10 and str(grid[row])[pc + dc] == "_" and str(grid[row + 1])[pc + dc] in ("_", "s")) and (kid.get("dir") == d or not (0 <= col - dc < 10 and str(grid[row])[col - dc] == "_"))
     if (at_edge and row in (0, 1)) or vis_1s: bridge.send_events([{"key": key, "down": True}, {"sleep": 0.95 if at_edge else (0.65 if kid.get("dir") == d else 0.85)}, {"key": key, "down": False}]); time.sleep(0.85); return "ok:step_drop", False
-  if skill == "walk_to" and kid.get("col") in (-1, 10) and kw.get("col") == kid.get("col"): d_want = "L" if kw["col"] == -1 else "R"; k = "LEFT" if kw["col"] == -1 else "RIGHT"; bridge.send_events([{"key": k, "down": True}, {"sleep": 0.35 if kid.get("dir") == d_want else 0.65}, {"key": k, "down": False}]); time.sleep(0.3); return "reached:room_edge_step", False
+  is_headless = getattr(bridge, "_is_headless_bridge", False) is True
+  if not is_headless and skill == "walk_to" and kid.get("col") in (-1, 10) and kw.get("col") == kid.get("col"): d_want = "L" if kw["col"] == -1 else "R"; k = "LEFT" if kw["col"] == -1 else "RIGHT"; bridge.send_events([{"key": k, "down": True}, {"sleep": 0.35 if kid.get("dir") == d_want else 0.65}, {"key": k, "down": False}]); time.sleep(0.3); return "reached:room_edge_step", False
   sk_kw = dict(kw)
-  if fast and skill in ("walk_to", "running_jump"):
+  if fast and (skill in ("walk_to", "running_jump") or (skill == "standing_jump" and is_headless)):
     sk_kw["fast"] = True
   res = bridge.send_skill(skill, **sk_kw); return (f"{res.get('status')}:{res.get('reason')}" if isinstance(res, Mapping) else str(res)), bool(isinstance(res, Mapping) and res.get("room_changed"))
 def _exec(bridge: Any, skill: str, kw: Mapping[str, Any], state: Mapping[str, Any], fog: SimpleFogMap | None = None) -> str: return _exec_step(bridge, skill, kw, state, fog)[0]
 _gsig = lambda st: (tuple((g.get("row"), g.get("col"), bool(g.get("is_open"))) for g in st.get("gates", [])), str(st.get("left_edge_col", "")), str(st.get("right_edge_col", "")))
+def _settle_falling_entry(bridge: Any, st: Mapping[str, Any]) -> Mapping[str, Any]:
+  """Catches a ledge (`LEFTSHIFT` + `UP`) or lands cleanly when an episode starts mid-fall."""
+  ks = st.get("kid", {})
+  if not ks.get("alive", True):
+    return st
+  row_i = ks.get("row")
+  act_i = ks.get("action")
+  fy_i = int(ks.get("fall_y", 0) or 0)
+  mid_fall = (not isinstance(row_i, int) or row_i < 0) or act_i in (3, 4) or fy_i != 0
+  if not mid_fall or not hasattr(bridge, "send_events"):
+    return st
+  up_held = False
+  try:
+    bridge.send_events([{"key": "LEFTSHIFT", "down": True}])
+    for _ in range(48):
+      bridge.send_events([{"sleep": 1.0 / 12.0}])
+      st = bridge.get_state()
+      k = st.get("kid", {})
+      if not k.get("alive", True):
+        break
+      act = k.get("action")
+      kr = k.get("row")
+      fy = int(k.get("fall_y", 0) or 0)
+      if act in (2, 6) and not up_held:
+        bridge.send_events([{"key": "UP", "down": True}])
+        up_held = True
+      elif up_held and act not in (2, 6):
+        bridge.send_events([{"key": "UP", "down": False}, {"key": "LEFTSHIFT", "down": False}])
+        up_held = False
+        if act == 0 and isinstance(kr, int) and kr in (0, 1, 2) and fy == 0:
+          break
+      elif act == 0 and isinstance(kr, int) and kr in (0, 1, 2) and fy == 0:
+        break
+  finally:
+    rel = [{"key": "LEFTSHIFT", "down": False}]
+    if up_held:
+      rel.insert(0, {"key": "UP", "down": False})
+    bridge.send_events(rel)
+  return st
+
+
 def _settle_fall(bridge: Any, st: Mapping[str, Any]) -> Mapping[str, Any]:
-  for _ in range(5):
-    ks, gs = st.get("kid", {}), st.get("grid", []); kr, kc = ks.get("row"), ks.get("col")
-    if not ks.get("alive", True) or (kr in (0, 1, 2) and not (isinstance(kr, int) and isinstance(kc, int) and 0 <= kr < len(gs) and 0 <= kc < len(str(gs[kr])) and str(gs[kr])[kc] == "_" and (ks.get("action") in (3, 4) or (ks.get("action") == 5 and ks.get("frame") in (102, 103, 104, 105, 106)) or int(ks.get("fall_y", 0) or 0) != 0))): break
-    time.sleep(0.35); st = bridge.get_state()
+  max_iters = 24 if int(st.get("is_feather_fall", 0) or 0) > 0 else 12
+  for _ in range(max_iters):
+    ks = st.get("kid", {})
+    kr = ks.get("row")
+    act = ks.get("action")
+    fy = int(ks.get("fall_y", 0) or 0)
+    falling = (
+        not isinstance(kr, int)
+        or kr not in (0, 1, 2)
+        or act in (3, 4)
+        or fy != 0
+        or (act == 5 and ks.get("frame") in (102, 103, 104, 105, 106))
+    )
+    if not ks.get("alive", True) or not falling:
+      break
+    time.sleep(0.15)
+    st = bridge.get_state()
   return st
 def _dst_has_unpressed_btn_on_row(fog: SimpleFogMap, dst_rm: int, direction: str, row_i: int) -> bool:
   info = fog.rooms.get(dst_rm)
@@ -870,7 +1006,7 @@ def _load_student_policy(path: str | Path) -> Any:
   return LocalStudentPolicy(data)
 
 
-def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-decision-1", max_turns: int = 180, video_out: str | Path = "", map_out: str | Path = "", max_steps: int | None = None, memory_path: str | Path = "", use_quicksave: bool = False, trace_out: str | Path = "", student_weights: str | Path = "", student_margin: float = 0.25, student_policy: Any | None = None, student_temperature: float = 0.0, student_rng: Any = None, rl_trajectory_out: list[dict[str, Any]] | None = None, reward_fn: Callable[..., float] | None = None, adaptive_temp: bool = True) -> dict[str, Any]:
+def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-decision-1", max_turns: int = 180, video_out: str | Path = "", map_out: str | Path = "", max_steps: int | None = None, memory_path: str | Path = "", use_quicksave: bool = False, trace_out: str | Path = "", student_weights: str | Path = "", student_margin: float = 0.25, student_policy: Any | None = None, student_temperature: float = 0.0, student_rng: Any = None, rl_trajectory_out: list[dict[str, Any]] | None = None, reward_fn: Callable[..., float] | None = None, adaptive_temp: bool = True, on_goal_selected: Callable[[str, str, dict[str, float], float, float], None] | None = None) -> dict[str, Any]:
   """Runs a closed-loop episode until level clear or ``max_steps``, with optional persistent map memory."""
   active_student = student_policy if student_policy is not None else (_load_student_policy(student_weights) if student_weights else None)
   if active_student is not None and hasattr(active_student, "reset_memory"):
@@ -888,6 +1024,8 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
   ever_pressed_buttons: set[tuple[int, int, int]] = set()
   wiped_for_gates: set[tuple[int, int, int]] = set()
   bounce_rm: int | None = None
+  noop_btn_pos: tuple[int, int, int] | None = None
+  recent_decisions: deque[tuple[int, int, int, str]] = deque(maxlen=12)
   if start_rm > 0 and any(g.get("type") == "exit_door" and g.get("row") == st.get("kid", {}).get("row") and abs(int(g.get("col", -9)) - int(st.get("kid", {}).get("col", 9))) <= 1 and int(g.get("tile_id", 0)) in (16, 17) and int(g.get("bg", 0)) >= 40 for g in st.get("gates", ())):
     fog.ignored_exit_rooms.add(start_rm)
   _can_qs = lambda s: bool((k := s.get("kid", {})).get("alive", True)) and int(k.get("action", 0) or 0) == 0 and int(k.get("fall_y", 0) or 0) == 0 and k.get("sword") != 2 and isinstance(k.get("row"), int) and isinstance(k.get("col"), int) and 0 <= k["row"] < len(g := s.get("grid", ())) and 0 <= k["col"] < len(str(g[k["row"]])) and str(g[k["row"]])[k["col"]] not in ("_", "s", "L")
@@ -897,11 +1035,12 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
   def _qs(tag: Any, rm_now: int | None = None) -> None:
     nonlocal qs_saved, qs_key, qs_rm, qs_deaths, qs_pressed, qs_noop; bridge.send_events([{"key": "F6", "down": True}, {"sleep": 0.10}, {"key": "F6", "down": False}]); time.sleep(0.35); qs_saved, qs_key, qs_deaths = True, tag, 0; qs_rm = rm_now if rm_now is not None else qs_rm; qs_pressed = set(fog.pressed_buttons); qs_noop = set(fog.noop_buttons)
   def _recover_from_death_or_trap(died_rm: int, died_st: Mapping[str, Any]) -> None:
-    nonlocal st, deaths, l_lnch, l_walk, pp_rm, p_rm, entered_from, pp_t, qs_saved, qs_key, qs_rm, qs_deaths, sprint_steps, last_pressed_btn, bounce_rm
+    nonlocal st, deaths, l_lnch, l_walk, pp_rm, p_rm, entered_from, pp_t, qs_saved, qs_key, qs_rm, qs_deaths, sprint_steps, last_pressed_btn, bounce_rm, noop_btn_pos
     deaths += 1
     sprint_steps = 0
     last_pressed_btn = None
     bounce_rm = None
+    noop_btn_pos = None
     known_open_gates.clear()
     ever_pressed_buttons.clear()
     wiped_for_gates.clear()
@@ -909,6 +1048,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
     blk.clear()
     blk_g.clear()
     edge_visits.clear()
+    recent_decisions.clear()
     g = died_st.get("guard", {})
     dk = died_st.get("kid", {})
     dg = died_st.get("grid", ())
@@ -943,14 +1083,21 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         hist.append(f"rm{died_rm}:died_quickload")
         return
     bridge.send_macro("restart_level")
-    time.sleep(0.8)
     st = bridge.get_state()
+    if not st.get("kid", {}).get("alive", True):
+      for _ in range(16):
+        time.sleep(0.05)
+        st = bridge.get_state()
+        if st.get("kid", {}).get("alive", True):
+          break
+    st = _settle_falling_entry(bridge, st)
     fog.reset_dynamic_state()
     start_rm = int(st.get("drawn_room", 0) or 0)
     if active_student is not None and hasattr(active_student, "reset_memory"):
       active_student.reset_memory()
     qs_saved, qs_key, qs_rm, qs_deaths = False, None, None, 0
     hist.append(f"rm{died_rm}:died")
+  st = _settle_falling_entry(bridge, st)
   with (tempfile.TemporaryDirectory() if video_out else nullcontext()) as td, (BackgroundFrameRecorder(getattr(bridge, "base_url", "http://192.168.86.57:8765"), td) if video_out else nullcontext()) as rec:
     while motor_steps < limit and not clr:
       st = _settle_fall(bridge, st); sw1, rm, kid, clr = int(bool(st.get("have_sword", sw1))), int(st.get("drawn_room", 0) or 0), st.get("kid", {}), int(st.get("level", start_lvl)) > start_lvl
@@ -958,8 +1105,13 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
       if not kid.get("alive", True):
         _recover_from_death_or_trap(rm, st)
         continue
+      pos_now = (rm, int(kid.get("row", 0)), int(kid.get("col", 0)))
+      if noop_btn_pos != pos_now:
+        noop_btn_pos = None
       orig_goals = available_goals(st, fog)
-      if not orig_goals:
+      if noop_btn_pos == pos_now:
+        orig_goals.pop("PRESS_BUTTON", None)
+      if not orig_goals and noop_btn_pos != pos_now:
         fog.blocked_exits.difference_update({x for x in fog.blocked_exits if x[0] == rm})
         blk.clear()
         blk_g.clear()
@@ -971,7 +1123,10 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           sw1, clr = int(bool(st.get("have_sword", sw1))), True
           break
         rm_now = int(st.get("drawn_room", 0) or 0)
-        if not st.get("kid", {}).get("alive", True) or not available_goals(st, fog):
+        rem_g = available_goals(st, fog)
+        if noop_btn_pos == (rm_now, int(st.get("kid", {}).get("row", 0)), int(st.get("kid", {}).get("col", 0))):
+          rem_g.pop("PRESS_BUTTON", None)
+        if not st.get("kid", {}).get("alive", True) or not rem_g:
           _recover_from_death_or_trap(rm_now, st)
         continue
       if sprint_steps > 0 and any(g in orig_goals for g in ("FIGHT_GUARD", "PICKUP_SWORD", "DRINK_POTION", "ENTER_EXIT_DOOR")):
@@ -980,6 +1135,9 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         sprint_steps = 0
       gr_now, gc_now, kr_now = st.get("grid", []), int(kid.get("col", -1)), int(kid.get("row", -1))
       if 0 <= kr_now < len(gr_now) and 0 <= gc_now < len(str(gr_now[kr_now])) and str(gr_now[kr_now])[gc_now] == "L" and not _walkable_fn(st, None)(kr_now, gc_now) and (safe_adj := next((gc_now + dc for dc in (-1, 1) if _walkable_fn(st, None)(kr_now, gc_now + dc)), None)) is not None:
+        if on_goal_selected is not None:
+          nudge_goal = "GO_LEFT" if safe_adj < gc_now else "GO_RIGHT"
+          on_goal_selected(nudge_goal, "walk_to", {nudge_goal: 1.0}, 1.0, 0.0)
         bridge.send_skill("walk_to", col=safe_adj)
         st = bridge.get_state()
         continue
@@ -1017,13 +1175,22 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           pp_t, pp_rm = 0, None
       fog.observe(st); gsig = _gsig(st); (fog.blocked_exits.difference_update({x for x in fog.blocked_exits if x[0] == rm}), blk.clear(), blk_g.clear()) if p_g is not None and gsig != p_g and rm == p_rm else None
       for g_item in st.get("gates", ()):
-        if isinstance(g_item, Mapping) and g_item.get("is_open") and rm > 0:
+        if isinstance(g_item, Mapping) and g_item.get("type") != "exit_door" and g_item.get("is_open") and rm > 0:
           g_key = (rm, int(g_item.get("row", -1)), int(g_item.get("col", -1)))
           wiped_for_gates.discard(g_key)
           if g_key not in known_open_gates:
             known_open_gates.add(g_key)
             if last_pressed_btn is not None:
               fog.record_button_gate_link(last_pressed_btn, g_key)
+      for ek in ("left_edge_col", "right_edge_col"):
+        for ri, ch in enumerate(str(st.get(ek, ""))):
+          if ch == "O" and rm > 0:
+            g_key = (rm, ri, -1 if ek == "left_edge_col" else 9)
+            wiped_for_gates.discard(g_key)
+            if g_key not in known_open_gates:
+              known_open_gates.add(g_key)
+              if last_pressed_btn is not None:
+                fog.record_button_gate_link(last_pressed_btn, g_key)
       closed_g = {
           (rm, int(g.get("row", -1)), int(g.get("col", -1)))
           for g in st.get("gates", ())
@@ -1073,24 +1240,55 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         goals = {k: v for k, v in goals.items() if k not in pp_u} or {k: v for k, v in orig_goals.items() if k not in pp_u} or goals
       if sprint_steps > 0 and any(g in goals for g in ("FIGHT_GUARD", "PICKUP_SWORD", "DRINK_POTION", "ENTER_EXIT_DOOR")):
         sprint_steps = 0
+      if len(goals) >= 2:
+        loop_blocked = {
+            g for g in goals
+            if recent_decisions.count((rm, pos[1], pos[2], g)) >= 2
+        }
+        if loop_blocked:
+          if len(goals) > len(loop_blocked):
+            goals = {k: v for k, v in goals.items() if k not in loop_blocked}
+          else:
+            drop_g = max(
+                loop_blocked,
+                key=lambda g: (
+                    recent_decisions.count((rm, pos[1], pos[2], g)),
+                    max(
+                        i for i, d in enumerate(recent_decisions)
+                        if d == (rm, pos[1], pos[2], g)
+                    ),
+                ),
+            )
+            goals = {k: v for k, v in goals.items() if k != drop_g}
       used_s0, blocked_goals_rm = False, tuple(sorted({g for (brm, g) in blk_g if brm == rm} | {g for g in goals if fog.failed_goals.get((rm, kid_row, g), 0) >= 2}))
-      if sprint_steps > 0 and len(goals) > 1 and (rec_dir := fog.recommended_exit_dir(st, entered_from)) and f"GO_{rec_dir}" in goals and not (len(tr) >= 2 and int(st.get("room_links", {}).get(rec_dir.lower(), 0) or 0) == tr[-2]):
+      goal_probs: dict[str, float] = {}
+      if sprint_steps > 0 and len(goals) > 1 and (rec_dir := fog.recommended_exit_dir(st, entered_from)) in ("LEFT", "RIGHT") and f"GO_{rec_dir}" in goals and not (len(tr) >= 2 and int(st.get("room_links", {}).get(rec_dir.lower(), 0) or 0) == tr[-2]):
         goal, conf, lat, calls = f"GO_{rec_dir}", 1.0, 0.0, 0
+        goal_probs = {goal: 1.0}
       else:
         if active_student is not None and len(goals) > 1:
           eff_temp = max(float(student_temperature), 0.85) if (adaptive_temp and (rm_t >= 3 or pp_t > 0 or max_ev >= 2)) else float(student_temperature)
           s0_dec = active_student.decide(st, fog, goals, entered_from=entered_from, room_turns=rm_t, blocked_goals=blocked_goals_rm, recent_rooms=rec_rm, temperature=eff_temp, rng=student_rng)
           if student_margin <= 0.0 or (s0_dec.margin >= student_margin and pp_t == 0 and rm_t < 6):
             goal, conf, lat, calls = s0_dec.goal, s0_dec.confidence, s0_dec.latency_ms, 0
+            raw_probs = getattr(s0_dec, "probs", None)
+            goal_probs = {str(k): float(v) for k, v in raw_probs.items()} if isinstance(raw_probs, Mapping) and raw_probs else {goal: float(conf)}
             s0_calls += 1; s0_lats.append(s0_dec.latency_ms); used_s0 = True
         if not used_s0:
           s1_probs_buf: dict[str, float] = {}
           goal, conf, lat, calls = _decide(client, model, st, goals, fog, hist, rm_t, entered_from, rec_rm, probs_out=s1_probs_buf)
+          if len(goals) == 1:
+            goal_probs = {goal: 1.0}
+          elif s1_probs_buf:
+            goal_probs = {g: float(s1_probs_buf[g]) for g in goals if g in s1_probs_buf} or {goal: float(conf)}
+          else:
+            goal_probs = {goal: float(conf)}
           if trace_logger is not None and len(goals) > 1:
             legal_p = {g: max(0.0, float(s1_probs_buf.get(g, 0.0))) for g in goals}
             p_sum = sum(legal_p.values())
             norm_p = {g: v / p_sum for g, v in legal_p.items()} if p_sum > 0.0 else {g: (1.0 if g == goal else 0.0) for g in goals}
             trace_logger.buffer_step(level=int(st.get("level", start_lvl) or start_lvl), room=rm, grid_tensor=extract_grid_tensor(st), candidate_features=extract_candidate_features(st, fog, goals, entered_from=entered_from, room_turns=rm_t, blocked_goals=blocked_goals_rm, recent_rooms=rec_rm), teacher_choice=goal, teacher_probs=norm_p, source="S1", s2_override=False)
+      recent_decisions.append((rm, pos[1], pos[2], goal))
       rl_cand_feats = extract_candidate_features(st, fog, goals, entered_from=entered_from, room_turns=rm_t, blocked_goals=blocked_goals_rm, recent_rooms=rec_rm) if (rl_trajectory_out is not None and used_s0 and len(goals) > 1) else {}
       pre_vis_n, pre_btns_n, pre_sw_v, pre_guards_v = len(vis), len(fog.pressed_buttons), sw1, guards
       turn_new_room, turn_drank, turn_failed, turn_cycle = False, False, False, bool(pp_t > 0)
@@ -1112,15 +1310,21 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         if sprint_steps > 0 and goal in ("GO_LEFT", "GO_RIGHT") and not on_chomper and (skill == "running_jump" or (skill == "walk_to" and kw.get("col") in (-1, 10) and pos[2] not in (-1, 10))) and not _dst_has_entry_pit(fog, st, pos[1], goal[3:].lower()) and not _cur_has_pit_ahead(st, pos[1], pos[2], goal[3:].lower()):
           skill, kw = "blind_sprint", {"dir": goal[3], "max_sec": 20.0}
         if step_i > 0 and (skill, tuple(sorted(kw.items()))) in blk.get(pos, ()): blk_g.add((commit_rm, goal)); break
+        if on_goal_selected is not None and step_i == 0:
+          on_goal_selected(goal, skill, dict(goal_probs), float(conf), float(lat))
         l_lnch, l_hp, wc = (commit_rm, pos[1], f"{skill}_{kw['dir']}" if "dir" in kw else skill), int(st.get("hitp_curr", 3) or 3), (kw.get("col") if skill == "walk_to" and kw.get("col") not in (-1, 10) else None)
         if use_quicksave and skill == "fight_guard" and qs_key != ("fight", commit_rm, pos[1]) and _can_qs(st): _qs(("fight", commit_rm, pos[1]))
         if wc is not None and pos[2] not in (-1, 10) and int(wc) not in (0, 9) and l_walk == (commit_rm, pos[1], int(wc)) and abs(int(wc) - pos[2]) == 1: wd, mac, tmac = (("L", "step_left", "turn_left") if int(wc) < pos[2] else ("R", "step_right", "turn_right")); (bridge.send_macro(tmac), time.sleep(0.35)) if ck.get("dir") != wd else None; res = bridge.send_macro(mac); time.sleep(0.35); status, rm_chg, l_walk = (f"macro:{res.get('status', 'ok')}" if isinstance(res, Mapping) else "macro:step"), bool(isinstance(res, Mapping) and res.get("room_changed")), None
-        else: status, rm_chg = _exec_step(bridge, skill, kw, st, fog, fast=(sprint_steps > 0 or (skill == "walk_to" and kw.get("col") in (-1, 10) and goal != "FIGHT_GUARD" and _guard_live(st.get("guard", {})) and st.get("guard", {}).get("room") == commit_rm and st.get("guard", {}).get("row") == pos[1]))); l_walk = (commit_rm, pos[1], int(wc)) if wc is not None else None
+        else:
+          open_row_gate = any(isinstance(g_it, Mapping) and g_it.get("is_open") and g_it.get("type") != "exit_door" and int(g_it.get("row", -1)) == pos[1] for g_it in st.get("gates", ()))
+          row_s_fast = str(st.get("grid", ())[pos[1]]) if 0 <= pos[1] < len(st.get("grid", ())) else ""
+          fast_sj_plate = skill == "standing_jump" and "b" in row_s_fast and not any(hz in row_s_fast for hz in ("__", "_s", "s_", "_L", "L_", "ss"))
+          status, rm_chg = _exec_step(bridge, skill, kw, st, fog, fast=(sprint_steps > 0 or (open_row_gate and ((skill == "walk_to" and kw.get("col") in (-1, 10)) or fast_sj_plate)) or (skill == "walk_to" and kw.get("col") in (-1, 10) and goal != "FIGHT_GUARD" and _guard_live(st.get("guard", {})) and st.get("guard", {}).get("room") == commit_rm and st.get("guard", {}).get("row") == pos[1]))); l_walk = (commit_rm, pos[1], int(wc)) if wc is not None else None
         if skill == "blind_sprint" and any(r in status for r in ("passed_gate", "dropped_row", "wall_or_closed_gate")):
           sprint_steps = 0
         motor_steps += 1; sprint_steps = max(0, sprint_steps - 1); guards += int(status == "ok:guard_defeated"); logging.info("Step %d (api=%d) rm=%d c=%d r=%d -> %s/%s (%.3f, %.1fms) => %s", motor_steps, api_calls, commit_rm, pos[2], pos[1], goal, skill, conf, lat, status)
         ed = "left" if (kw.get("col") == -1 or pos[2] == 0) else "right"; es = str(st.get(f"{ed}_edge_col", "")); ((fog.blocked_exits.add((commit_rm, 0, "up") if goal == "GO_UP" else (commit_rm, pos[1], ed)), fog.pressed_buttons.difference_update({b for b in fog.pressed_buttons if b[0] == commit_rm}), fog.noop_buttons.difference_update({b for b in fog.noop_buttons if b[0] == commit_rm})) if ((status == "stopped:wall_blocked" and skill == "walk_to" and kw.get("col") in (-1, 10) and (not es or (pos[1] < len(es) and es[pos[1]] in ("G", "W")))) or (status == "failed:no_climbable_ledge" and skill == "climb_ledge" and ((goal == "GO_UP" and pos[1] == 0) or (pos[2] in (0, 9) and ((pos[2] == 0 and kw.get("dir") == "L") or (pos[2] == 9 and kw.get("dir") == "R")))))) else None)
-        post, grid = bridge.get_state(), st.get("grid", []); (time.sleep(0.6), post := bridge.get_state()) if skill == "walk_to" and isinstance(kw.get("col"), int) and int(post.get("drawn_room", commit_rm) or commit_rm) == commit_rm and int(post.get("kid", {}).get("row", 0)) == pos[1] and pos[1] < len(grid) and 0 <= kw["col"] < 10 and str(grid[pos[1]])[kw["col"]] == "L" else None
+        post, grid = bridge.get_state(), st.get("grid", []); (time.sleep(1.2), post := bridge.get_state()) if skill == "walk_to" and isinstance(kw.get("col"), int) and int(post.get("drawn_room", commit_rm) or commit_rm) == commit_rm and int(post.get("kid", {}).get("row", 0)) == pos[1] and pos[1] < len(grid) and 0 <= kw["col"] < 10 and str(grid[pos[1]])[kw["col"]] == "L" else None
         (time.sleep(0.18), post := bridge.get_state()) if sprint_steps == 0 and int(post.get("level", start_lvl)) <= start_lvl and (rm_chg or int(post.get("drawn_room", commit_rm) or commit_rm) != commit_rm) else None
         (time.sleep(1.6), post := bridge.get_state()) if goal == "PICKUP_SWORD" and not int(post.get("have_sword", sw1)) and _tiles(st, "S") and not _tiles(post, "S") else None
         if int(post.get("level", start_lvl)) > start_lvl: sw1, clr, st = int(bool(post.get("have_sword", sw1))), True, post; break
@@ -1129,7 +1333,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           if commit_rm in fog.rooms:
             fog.rooms[commit_rm]["exit_doors"] = []
         sw1, pk = int(bool(post.get("have_sword", sw1))), post.get("kid", {}); ppos = (int(post.get("drawn_room", commit_rm) or commit_rm), int(pk.get("row", 0)), int(pk.get("col", 0))); entered_new = ppos[0] > 0 and ppos[0] not in vis; (vis.add(ppos[0]) if ppos[0] > 0 else None); turn_new_room = turn_new_room or entered_new; on_btn = ppos[0] == commit_rm and 0 <= ppos[1] < len(grid) and 0 <= ppos[2] < len(str(grid[ppos[1]])) and str(grid[ppos[1]])[ppos[2]] == "B"
-        hist.append(f"rm{commit_rm} c{pos[2]}r{pos[1]}:{f'approach_{goal}' if skill == 'walk_to' and ((goal == 'PRESS_BUTTON' and not on_btn) or goal in ('PICKUP_SWORD', 'ENTER_EXIT_DOOR')) else goal}:{skill}->{status}"); low = status.lower(); failed = low.startswith(("failed:", "timeout", "skipped:")) or any(t in low for t in ("climbed=false", "max_retries", "wall_blocked", "did_not_drop", "timeout", "unsafe_drop_aborted")); noop = failed or (skill == "fight_guard" and status == "stopped:pit_in_front") or (skill not in ("walk_to", "fight_guard", "pickup", "enter_exit_door", "drink_potion") and ppos == pos) or (skill not in ("fight_guard", "pickup", "drink_potion") and abs(int(pk.get("x", 0)) - pre_x) <= 4 and ppos == pos); turn_failed = turn_failed or any(t in low for t in ("failed:", "timeout", "max_retries"))
+        hist.append(f"rm{commit_rm} c{pos[2]}r{pos[1]}:{f'approach_{goal}' if skill == 'walk_to' and ((goal == 'PRESS_BUTTON' and not on_btn) or goal in ('PICKUP_SWORD', 'ENTER_EXIT_DOOR')) else goal}:{skill}->{status}"); low = status.lower(); failed = low.startswith(("failed:", "timeout", "skipped:")) or any(t in low for t in ("climbed=false", "max_retries", "wall_blocked", "wall_hit", "did_not_drop", "timeout", "unsafe_drop_aborted")); noop = failed or (skill == "fight_guard" and status == "stopped:pit_in_front") or (skill not in ("walk_to", "fight_guard", "pickup", "enter_exit_door", "drink_potion") and ppos == pos) or (skill not in ("fight_guard", "pickup", "drink_potion") and abs(int(pk.get("x", 0)) - pre_x) <= 4 and ppos == pos); turn_failed = turn_failed or any(t in low for t in ("failed:", "timeout", "max_retries", "wall_hit"))
         if any(t in low for t in ("no_climbable_ledge", "max_retries", "timeout", "died")):
           fog.record_failed_goal(commit_rm, pos[1], goal)
         if status == "stopped:unsafe_drop_aborted" and l_lnch and l_lnch[1] == 2:
@@ -1140,15 +1344,24 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           bounce_rm = commit_rm
         if ppos[0] > 0:
           for g_item in post.get("gates", ()):
-            if isinstance(g_item, Mapping) and g_item.get("is_open"):
+            if isinstance(g_item, Mapping) and g_item.get("type") != "exit_door" and g_item.get("is_open"):
               g_key = (ppos[0], int(g_item.get("row", -1)), int(g_item.get("col", -1)))
               wiped_for_gates.discard(g_key)
               if g_key not in known_open_gates:
                 known_open_gates.add(g_key)
                 if last_pressed_btn is not None:
                   fog.record_button_gate_link(last_pressed_btn, g_key)
+          for ek in ("left_edge_col", "right_edge_col"):
+            for ri, ch in enumerate(str(post.get(ek, ""))):
+              if ch == "O":
+                g_key = (ppos[0], ri, -1 if ek == "left_edge_col" else 9)
+                wiped_for_gates.discard(g_key)
+                if g_key not in known_open_gates:
+                  known_open_gates.add(g_key)
+                  if last_pressed_btn is not None:
+                    fog.record_button_gate_link(last_pressed_btn, g_key)
         guard_defeated = status == "ok:guard_defeated" or (_guard_live(st.get("guard", {})) and not _guard_live(post.get("guard", {})))
-        drank_potion = (skill == "drink_potion" and not failed) or int(post.get("hitp_curr", 0) or 0) > int(st.get("hitp_curr", 0) or 0) or int(post.get("hitp_max", 0) or 0) > int(st.get("hitp_max", 0) or 0)
+        drank_potion = (skill == "drink_potion" and not failed) or int(post.get("hitp_curr", 0) or 0) > int(st.get("hitp_curr", 0) or 0) or int(post.get("hitp_max", 0) or 0) > int(st.get("hitp_max", 0) or 0) or int(post.get("is_feather_fall", 0) or 0) > int(st.get("is_feather_fall", 0) or 0)
         turn_drank = turn_drank or drank_potion
         btn_now = (commit_rm, ppos[1], ppos[2])
         new_gate_opened = opened_any and btn_now not in ever_pressed_buttons
@@ -1169,6 +1382,8 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           ever_pressed_buttons.add(btn_now)
           last_pressed_btn = btn_now
           fog.record_button_pressed(commit_rm, ppos[1], ppos[2], opened_gate=op or (status != "reached:already_at_col" and not in_cl)) if (op or status != "reached:already_at_col" or not in_cl) else None; (fog.blocked_exits.clear() if (op or (first_press and status != "reached:already_at_col")) else None); (blk.setdefault(pos, set()).add((skill, tuple(sorted(kw.items())))) if status == "reached:already_at_col" else blk.clear())
+          if status == "reached:already_at_col" and not op and ppos == pos:
+            noop_btn_pos = btn_now
           if not op and not in_cl and fog.exit_rooms:
             fog.button_pressed_after_exit = True
           if (op or first_press) and not op and not in_cl and any(r != commit_rm and (any("G" in str(info.get(ek, "")) for ek in ("left_edge_col", "right_edge_col")) or any(not o for _, _, o in info.get("non_exit_gates", ())) or any("G" in str(rw) for rw in info.get("grid", ()))) for r, info in fog.rooms.items()):
@@ -1177,7 +1392,13 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         (blk.clear(), blk_g.clear()) if ppos[0] != commit_rm and not failed else (blk.setdefault(pos, set()).add((skill, tuple(sorted(kw.items())))) if (noop and status != "failed:fell") else None); noop_streak, st = (noop_streak + 1 if noop else 0), post
         if use_quicksave and sprint_steps == 0 and ppos[0] == commit_rm and commit_rm != start_rm and commit_rm != qs_rm and _can_qs(post):
           _qs(("room", commit_rm), commit_rm)
-        if not pk.get("alive", True) or ppos[0] != commit_rm or sw1 != commit_sw or status == "ok:guard_defeated" or status == "stopped:unsafe_drop_aborted" or (skill == "climb_ledge" and failed) or (goal == "FIGHT_GUARD" and not _guard_live(post.get("guard", {}))) or noop_streak >= 2: break
+        if ppos[0] == commit_rm and ppos[1] != pos[1] and entered_from is not None and entered_from in fog.rooms:
+          eg = fog.rooms[entered_from].get("grid", ())
+          lo_r, hi_r = min(pos[1], ppos[1]), max(pos[1], ppos[1])
+          if len(eg) >= 3 and all("_" not in str(eg[ri]) and "L" not in str(eg[ri]) for ri in range(lo_r, hi_r)):
+            entered_from = None
+            tr = [commit_rm]
+        if not pk.get("alive", True) or ppos[0] != commit_rm or (sprint_steps > 0 and goal == "GO_DOWN" and ppos[1] > pos[1]) or sw1 != commit_sw or status == "ok:guard_defeated" or status == "stopped:unsafe_drop_aborted" or (skill == "climb_ledge" and failed) or (goal == "FIGHT_GUARD" and not _guard_live(post.get("guard", {}))) or noop_streak >= 2: break
       if rl_trajectory_out is not None:
         end_rm_now = int(st.get("drawn_room", commit_rm) or commit_rm)
         turn_died = not bool(st.get("kid", {}).get("alive", True))

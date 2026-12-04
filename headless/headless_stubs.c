@@ -5,6 +5,10 @@
 #include <SDL2/SDL_image.h>
 
 extern uint16_t is_restart_level;
+extern uint16_t current_level;
+extern uint16_t next_level;
+extern uint16_t hitp_curr;
+extern int16_t is_feather_fall;
 extern void __real_update_screen(void);
 
 typedef SDL_Surface* (*PopPngDecodeFn)(const uint8_t* data, int size);
@@ -148,6 +152,9 @@ void __wrap_play_sound_from_buffer(void* buffer) {
 }
 
 int __wrap_check_sound_playing(void) {
+	if (is_feather_fall > 0 && is_feather_fall <= 225 && hitp_curr > 0 && next_level == current_level) {
+		return 1;
+	}
 	return 0;
 }
 

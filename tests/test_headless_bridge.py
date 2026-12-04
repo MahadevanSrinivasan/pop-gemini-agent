@@ -390,6 +390,138 @@ class HeadlessPiBridgeTest(absltest.TestCase):
       st_g, rs_g = b._skill_walk_to(9, timeout=4.0, fast=False)
     self.assertEqual((st_g, rs_g), ("stopped", "wall_hit"))
 
+  def test_send_skill_stops_immediately_on_level_advance(self) -> None:
+    b = self._bridge
+    b.reset(6)
+    with mock.patch.object(
+        b,
+        "_skill_safe_hang_drop",
+        side_effect=headless_bridge._LevelAdvanced,
+    ):
+      res = b.send_skill("safe_hang_drop", dir="L")
+    self.assertTrue(res["ok"])
+    self.assertEqual(res["status"], "ok")
+    self.assertEqual(res["reason"], "level_cleared")
+    self.assertIsNone(b._in_skill_level)
+
+  def test_walk_to_stops_when_standing_against_closed_gate_right(self) -> None:
+    b = self._bridge
+    raw = bytes(3000)
+    k_gate = {
+        "room": 19,
+        "col": 7,
+        "row": 0,
+        "x": 169,
+        "y": 55,
+        "dir": "R",
+        "action": 0,
+        "alive": True,
+        "sword": 0,
+        "charid": 0,
+        "frame": 15,
+        "fall_x": 1,
+        "fall_y": 0,
+        "curr_seq": 6563,
+    }
+    snap_gate = {
+        "raw": raw,
+        "kid": k_gate,
+        "links": {"left": 12, "right": 14},
+    }
+
+    def tile_fn(_r: Any, _rm: int, _row: int, c: int) -> tuple[int, int]:
+      if c == 7:
+        return (4, 0)
+      return (1, 0)
+
+    with (
+        mock.patch.object(b, "_snap", return_value=snap_gate),
+        mock.patch.object(b, "_sheathe_if_drawn", return_value=snap_gate),
+        mock.patch.object(b, "_tile_at", side_effect=tile_fn),
+        mock.patch.object(b, "_is_walk_hazard", return_value=False),
+        mock.patch.object(b, "_is_safe_border_drop", return_value=False),
+    ):
+      st, rs = b._skill_walk_to(10, timeout=4.0, fast=False)
+    self.assertEqual((st, rs), ("stopped", "wall_blocked"))
+
+  def test_walk_to_fast_waits_for_opening_gate(self) -> None:
+    b = self._bridge
+    raw = bytes(3000)
+    k_start = {
+        "room": 7, "col": 6, "row": 2, "x": 146, "y": 181, "dir": "L",
+        "action": 0, "alive": True, "sword": 0, "charid": 0, "frame": 15,
+        "fall_x": 1, "fall_y": 0, "curr_seq": 6563,
+    }
+    k_exit = dict(k_start, room=2, col=9, x=190)
+    snap_start = {"raw": raw, "kid": k_start, "links": {"left": 2, "right": 9}}
+    snap_exit = {"raw": raw, "kid": k_exit, "links": {"left": 1, "right": 7}}
+
+    def tile_fn(_r: Any, _rm: int, _row: int, c: int) -> tuple[int, int]:
+      return (4, 24) if c == 5 else (1, 0)
+
+    with (
+        mock.patch.object(b, "_snap", side_effect=[snap_start, snap_start, snap_exit]),
+        mock.patch.object(b, "_sheathe_if_drawn", return_value=snap_start),
+        mock.patch.object(b, "_turn_to", return_value=snap_start),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_tile_at", side_effect=tile_fn),
+        mock.patch.object(b, "_is_walk_hazard", return_value=False),
+        mock.patch.object(b, "_is_safe_border_drop", return_value=False),
+        mock.patch.object(b, "_wait_opening_gate", return_value=(True, 10)) as wait_gate,
+    ):
+      st, rs = b._skill_walk_to(-1, timeout=4.0, fast=True)
+    self.assertEqual((st, rs), ("reached", "room_changed"))
+    wait_gate.assert_called_once_with(7, 2, 5)
+
+  def test_safe_hang_drop_row2_allows_two_story_to_row2_floor_with_hp(self) -> None:
+    b = self._bridge
+    raw = bytes(3000)
+    k_start = {
+        "room": 22, "col": 0, "row": 2, "x": 70, "y": 181, "dir": "R",
+        "action": 0, "alive": True, "sword": 0, "charid": 0, "frame": 15,
+        "fall_x": 1, "fall_y": 0, "curr_seq": 6563,
+    }
+    k_hung = {
+        "room": 15, "col": 0, "row": 0, "x": 68, "y": 55, "dir": "R",
+        "action": 2, "alive": True, "sword": 0, "charid": 0, "frame": 87,
+        "fall_x": 0, "fall_y": 0, "curr_seq": 7000,
+    }
+    k_land = dict(k_hung, col=1, row=2, x=78, y=181, action=0)
+    snap_start = {
+        "raw": raw, "drawn_room": 22, "kid": k_start, "guard_full": {"alive": False},
+        "have_sword": 1, "hitp_curr": 3, "is_feather_fall": 0,
+        "links": {"left": 0, "right": 16, "up": 0, "down": 15},
+    }
+    snap_hung = dict(snap_start, drawn_room=15, kid=k_hung)
+    snap_land = dict(snap_start, drawn_room=15, kid=k_land)
+
+    def tile_fn(_r: Any, rm: int, row: int, col: int) -> tuple[int, int]:
+      if rm == 22 and row == 2 and col == 1:
+        return (0, 0)
+      if rm == 15 and row in (0, 1) and col == 1:
+        return (0, 0)
+      return (1, 0)
+
+    calls = {"n": 0}
+    def snap_fn() -> dict[str, Any]:
+      calls["n"] += 1
+      if calls["n"] <= 3:
+        return snap_start
+      if calls["n"] <= 7:
+        return snap_hung
+      return snap_land
+
+    with (
+        mock.patch.object(b, "_snap", side_effect=snap_fn),
+        mock.patch.object(b, "_sheathe_if_drawn", return_value=snap_start),
+        mock.patch.object(b, "_turn_to", return_value=snap_start),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_tile_at", side_effect=tile_fn),
+        mock.patch.object(b, "_wait_settled", return_value=snap_land),
+    ):
+      st, rs = b._skill_safe_hang_drop("R", timeout=4.0)
+    self.assertEqual((st, rs), ("ok", "dropped"))
+
 
 if __name__ == "__main__":
   absltest.main()

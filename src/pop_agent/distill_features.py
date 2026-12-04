@@ -129,6 +129,8 @@ def extract_grid_tensor(state: Mapping[str, Any]) -> list[list[list[float]]]:
         chan = "G_closed" if (r, c) in closed_non_exit else "G_open"
       elif ch in _DIRECT_TILE_CHANNELS:
         chan = ch
+      elif ch == "F":
+        chan = "+"
       elif ch == "~":
         chan = "-"
       else:

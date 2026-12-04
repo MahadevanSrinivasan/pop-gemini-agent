@@ -4,11 +4,13 @@ import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 
+from pop_agent import simple_agent
 from pop_agent.recorder import BackgroundFrameRecorder, _stamp_hud
 from pop_agent.simple_agent import SimpleFogMap, _dst_has_entry_pit, available_goals, next_step, run_episode
 
@@ -31,6 +33,7 @@ def _state(
     right_edge_col: str = "",
     above_bottom_row: str = "",
     below_top_row: str = "..........",
+    is_feather_fall: int = 0,
 ) -> dict[str, object]:
   """Builds a synthetic SDLPoP /state payload for unit tests."""
   default_grid = ["W_________", "..........", "W........W"]
@@ -42,6 +45,7 @@ def _state(
       "have_sword": have_sword,
       "hitp_curr": hitp_curr,
       "hitp_max": hitp_max,
+      "is_feather_fall": is_feather_fall,
       "kid": {
           "room": room, "col": col, "row": row, "x": 58 + col * 14, "y": 181,
           "dir": "R", "alive": alive, "sword": sword_drawn,
@@ -2114,6 +2118,314 @@ class SimpleAgentTest(parameterized.TestCase):
     av_drop = available_goals(s_drop)
     self.assertIn("GO_DOWN", av_drop)
     self.assertEqual(next_step(s_drop, "GO_DOWN"), ("safe_hang_drop", {"dir": "L"}))
+
+  def test_shadow_chasm_offers_go_down_only_when_shadow_present(self) -> None:
+    # Authentic Shadow chasm ledge (charid=1): row-1 drop into unknown chasm is explored via GO_DOWN.
+    s_shadow = _state(
+        room=1,
+        col=7,
+        row=1,
+        level=6,
+        have_sword=1,
+        grid=["P_t_______", "PbO____B..", "WWW____WWW"],
+        below_top_row="WWW____WWW",
+        links={"left": 5, "right": 18, "down": 3},
+        guard={"room": 1, "col": 0, "row": 1, "alive": True, "hp": 4, "charid": 1},
+    )
+    av_shadow = available_goals(s_shadow)
+    self.assertIn("GO_DOWN", av_shadow)
+    self.assertEqual(next_step(s_shadow, "GO_DOWN"), ("safe_hang_drop", {"dir": "L"}))
+
+    # Even when links['down'] == 0, a Shadow-guarded chasm ledge offers exploratory GO_DOWN.
+    s_shadow_no_down = _state(
+        room=1,
+        col=7,
+        row=1,
+        level=6,
+        have_sword=1,
+        grid=["P_t_______", "PbG____...", "WWW____WWW"],
+        below_top_row="",
+        links={"left": 5, "right": 18, "down": 0},
+        guard={"room": 1, "col": 0, "row": 1, "alive": True, "hp": 4, "charid": 1},
+    )
+    self.assertIn("GO_DOWN", available_goals(s_shadow_no_down))
+
+    # Normal guard (charid=2) across an unvisited 3-story chasm does NOT unlock row-1 GO_DOWN.
+    s_normal_guard = _state(
+        room=1,
+        col=7,
+        row=1,
+        level=3,
+        have_sword=1,
+        grid=["P_t_______", "P.G____...", "WWW____WWW"],
+        below_top_row="WWW____WWW",
+        links={"left": 5, "right": 18, "down": 3},
+        guard={"room": 1, "col": 0, "row": 1, "alive": True, "hp": 3, "charid": 2},
+    )
+    self.assertNotIn("GO_DOWN", available_goals(s_normal_guard))
+
+  def test_feather_fall_potion_and_falling_entry_and_closed_gate_right(self) -> None:
+    # 1. 'F' potion triggers DRINK_POTION only when is_feather_fall == 0.
+    s_ff_pot = _state(
+        room=1,
+        col=9,
+        row=2,
+        level=7,
+        have_sword=1,
+        grid=["..___....P", "WW___WWWWW", "W_____PTFP"],
+        below_top_row="W_____tWWW",
+        links={"right": 2, "down": 3},
+        is_feather_fall=0,
+    )
+    self.assertEqual(available_goals(s_ff_pot), {"DRINK_POTION": "Drink potion r=2 c=8"})
+    self.assertEqual(next_step(s_ff_pot, "DRINK_POTION"), ("drink_potion", {"col": 8}))
+
+    # 2. When is_feather_fall > 0, multi-story GO_DOWN drop across fatal_pits / '_' is allowed.
+    fog_ff = SimpleFogMap()
+    fog_ff.fatal_pits.add((1, 2, "safe_hang_drop_L"))
+    s_ff_active = dict(s_ff_pot, is_feather_fall=25)
+    s_ff_active["kid"] = dict(s_ff_pot["kid"], col=6)
+    s_ff_active["grid"] = ["..___....P", "WW___WWWWW", "W_____PT.P"]
+    av_ff = available_goals(s_ff_active, fog_ff)
+    self.assertNotIn("DRINK_POTION", av_ff)
+    self.assertIn("GO_DOWN", av_ff)
+    self.assertEqual(next_step(s_ff_active, "GO_DOWN", fog_ff), ("safe_hang_drop", {"dir": "L"}))
+
+    # 3. Standing on closed gate 'G' blocks moving right past it.
+    s_on_gate = _state(
+        room=19,
+        col=7,
+        row=0,
+        level=7,
+        have_sword=1,
+        grid=["PGTB.bsG.P", "WWWWWWWWWW", "PGTBb.TG.P"],
+        links={"left": 12, "right": 14},
+        gates=[{"row": 0, "col": 7, "tile_id": 4, "type": "gate", "is_open": False}],
+    )
+    self.assertNotIn("GO_RIGHT", available_goals(s_on_gate))
+
+    # 4. _settle_falling_entry holds LEFTSHIFT and climbs with UP when starting mid-fall.
+    br = mock.MagicMock()
+    br.get_state.side_effect = [
+        {"kid": {"alive": True, "row": 1, "col": 1, "action": 2, "fall_y": 0}},
+        {"kid": {"alive": True, "row": 0, "col": 1, "action": 0, "fall_y": 0}},
+    ]
+    settled = simple_agent._settle_falling_entry(
+        br, {"kid": {"alive": True, "row": -1, "col": 2, "action": 7, "fall_y": 0}}
+    )
+    self.assertEqual(settled["kid"]["action"], 0)
+    self.assertEqual(settled["kid"]["row"], 0)
+    sent = [ev for c in br.send_events.call_args_list for ev in c.args[0]]
+    self.assertIn({"key": "LEFTSHIFT", "down": True}, sent)
+    self.assertIn({"key": "UP", "down": True}, sent)
+
+  def test_unvisited_border_jump_requires_solid_current_edge(self) -> None:
+    fog = SimpleFogMap()
+    # L3 rm=14: empty c=9 '_' + empty right_edge_col '_' -> must NOT jump into unvisited rm=18.
+    s_l3_rm14 = _state(
+        room=14,
+        col=8,
+        row=0,
+        level=3,
+        have_sword=1,
+        grid=["...__.__B_", "WWW__W__W_", "WWW__W__W_"],
+        right_edge_col="___",
+        links={"left": 11, "right": 18, "down": 13},
+    )
+    self.assertNotIn("GO_RIGHT", available_goals(s_l3_rm14, fog))
+
+    # L7 rm=22: solid c=9 'P' + empty right_edge_col '_' -> CAN jump into unvisited rm=24.
+    s_l7_rm22 = _state(
+        room=22,
+        col=5,
+        row=2,
+        level=7,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "WWWWWWWWWW", "P..T.T...P"],
+        right_edge_col="WW_",
+        links={"left": 23, "right": 24, "down": 10},
+    )
+    self.assertIn("GO_RIGHT", available_goals(s_l7_rm22, fog))
+
+  def test_on_goal_selected_fires_on_forced_single_goal_and_student_turns(
+      self,
+  ) -> None:
+    from pop_agent.local_student import StudentDecision
+
+    s_single = _state(
+        room=5,
+        col=4,
+        row=1,
+        level=1,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"],
+        links={"right": 6},
+    )
+    s_multi = _state(
+        room=6,
+        col=4,
+        row=1,
+        level=1,
+        have_sword=1,
+        grid=["WWWWWWWWWW", "......B...", "WWWWWWWWWW"],
+        links={"left": 5, "right": 7},
+    )
+    s_clear = _state(room=7, col=1, row=1, level=2, have_sword=1)
+
+    events: list[tuple[Any, ...]] = []
+
+    class _SpyBridge:
+      def __init__(self) -> None:
+        self._states = [s_single, s_multi, s_clear]
+        self._idx = 0
+
+      def get_state(self) -> dict[str, Any]:
+        st = self._states[min(self._idx, len(self._states) - 1)]
+        return dict(st)
+
+      def send_skill(self, skill: str, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        events.append(("send_skill", skill))
+        self._idx += 1
+        return {"status": "ok", "reason": "room_changed", "room_changed": True}
+
+    student = mock.MagicMock()
+    student.decide.return_value = StudentDecision(
+        goal="GO_RIGHT",
+        confidence=0.82,
+        margin=0.64,
+        probs={"GO_RIGHT": 0.82, "GO_UP": 0.18},
+        latency_ms=1.7,
+    )
+
+    def _on_goal_selected(
+        goal: str,
+        skill: str,
+        probs: dict[str, float],
+        confidence: float,
+        latency_ms: float,
+    ) -> None:
+      events.append(("callback", goal, skill, probs, confidence, latency_ms))
+
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary = run_episode(
+          _SpyBridge(),
+          student_policy=student,
+          student_margin=0.0,
+          max_steps=5,
+          on_goal_selected=_on_goal_selected,
+      )
+    self.assertTrue(summary["cleared"])
+    self.assertEqual(
+        events,
+        [
+            ("callback", "GO_RIGHT", "walk_to", {"GO_RIGHT": 1.0}, 1.0, 0.0),
+            ("send_skill", "walk_to"),
+            (
+                "callback",
+                "GO_RIGHT",
+                "walk_to",
+                {"GO_RIGHT": 0.82, "GO_UP": 0.18},
+                0.82,
+                1.7,
+            ),
+            ("send_skill", "walk_to"),
+        ],
+    )
+
+  def test_hard_loop_breaker_breaks_two_step_ping_pong_on_second_repeat(
+      self,
+  ) -> None:
+    from pop_agent.local_student import StudentDecision
+
+    # Room 20 has exits left and right, plus button at col 4.
+    # Student prefers GO_LEFT at col 7 and PRESS_BUTTON at col 4, causing a
+    # 2-step ping-pong unless the hard loop-breaker masks GO_LEFT on repeat #2.
+    s_c7 = _state(
+        room=20,
+        col=7,
+        row=1,
+        level=4,
+        have_sword=1,
+        grid=["WWWWWWWWWW", ".....B....", "WWWWWWWWWW"],
+        links={"left": 19, "right": 21},
+    )
+    s_c4 = _state(
+        room=20,
+        col=4,
+        row=1,
+        level=4,
+        have_sword=1,
+        grid=["WWWWWWWWWW", ".....B....", "WWWWWWWWWW"],
+        links={"left": 19, "right": 21},
+    )
+    s_done = _state(room=21, col=0, row=1, level=5, have_sword=1)
+
+    class _PingPongBridge:
+      def __init__(self) -> None:
+        self.state = dict(s_c7)
+        self.actions: list[tuple[int, str, dict[str, Any]]] = []
+
+      def get_state(self) -> dict[str, Any]:
+        return dict(self.state)
+
+      def send_skill(self, skill: str, **kwargs: Any) -> dict[str, Any]:
+        col = int(self.state["kid"]["col"])
+        target_col = kwargs.get("col")
+        self.actions.append((col, skill, dict(kwargs)))
+        if target_col == 10:
+          self.state = dict(s_done)
+          return {"status": "ok", "reason": "crossed_right", "room_changed": True}
+        if col == 7 and target_col == -1:
+          self.state = dict(s_c4)
+          return {"status": "ok:moved", "reason": "moved", "room_changed": False}
+        if col == 4 and target_col == 5:
+          self.state = dict(s_c7)
+          return {"status": "ok:moved", "reason": "moved", "room_changed": False}
+        return {"status": "failed", "reason": "fell", "room_changed": False}
+
+    seen_goals: list[str] = []
+
+    class _StubbornStudent:
+      def reset_memory(self) -> None:
+        pass
+
+      def decide(self, state, fog, goals, **kwargs) -> StudentDecision:
+        del fog, kwargs
+        col = int(state["kid"]["col"])
+        if col == 7 and "GO_LEFT" in goals:
+          g = "GO_LEFT"
+        elif col == 4 and "PRESS_BUTTON" in goals:
+          g = "PRESS_BUTTON"
+        elif "GO_RIGHT" in goals:
+          g = "GO_RIGHT"
+        else:
+          g = next(iter(goals))
+        return StudentDecision(
+            goal=g,
+            confidence=0.95,
+            margin=0.9,
+            probs={k: (0.95 if k == g else 0.05) for k in goals},
+            latency_ms=0.5,
+        )
+
+    br = _PingPongBridge()
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary = run_episode(
+          br,
+          student_policy=_StubbornStudent(),
+          student_margin=0.0,
+          max_steps=20,
+          on_goal_selected=lambda g, *_: seen_goals.append(g),
+      )
+
+    self.assertTrue(summary["cleared"])
+    # Turns 1..4: GO_LEFT, PRESS_BUTTON, GO_LEFT, PRESS_BUTTON.
+    # Turn 5 (2nd repeat at c=7): GO_LEFT is masked out -> GO_RIGHT clears.
+    self.assertEqual(
+        seen_goals,
+        ["GO_LEFT", "PRESS_BUTTON", "GO_LEFT", "PRESS_BUTTON", "GO_RIGHT"],
+    )
 
 
 if __name__ == "__main__":

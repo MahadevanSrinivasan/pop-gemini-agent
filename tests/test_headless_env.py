@@ -245,6 +245,19 @@ class HeadlessSDLPoPEnvTest(absltest.TestCase):
     )
     self.assertEqual(json.loads(res_false), json.loads(res_true))
 
+  def test_feather_fall_persists_and_decodes_tile(self) -> None:
+    self._env.reset(7)
+    st0 = self._env.get_state()
+    self.assertEqual(st0["is_feather_fall"], 0)
+    self._env._lib.feather_fall()
+    self.assertGreater(self._env.get_state()["is_feather_fall"], 0)
+    for _ in range(15):
+      self._env.step()
+    self.assertGreater(self._env.get_state()["is_feather_fall"], 0)
+    for _ in range(220):
+      self._env.step()
+    self.assertEqual(self._env.get_state()["is_feather_fall"], 0)
+
 
 if __name__ == "__main__":
   absltest.main()

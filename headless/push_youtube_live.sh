@@ -36,10 +36,12 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 echo "Streaming 1280x720 PPO broadcast from ${BROADCAST_URL} to YouTube Live..."
-exec ffmpeg -hide_banner -loglevel warning -stats \
-  -use_wallclock_as_timestamps 1 -f mpjpeg -i "${BROADCAST_URL}" \
-  -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 \
-  -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p \
-  -b:v 2500k -maxrate 2500k -bufsize 5000k -r 30 -g 60 \
+exec ffmpeg -nostdin -hide_banner -loglevel warning -stats \
+  -f mpjpeg -i "${BROADCAST_URL}" \
+  -re -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 \
+  -vf "setpts=(RTCTIME-RTCSTART)/(TB*1000000)" \
+  -fps_mode cfr -r 30 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p \
+  -b:v 2500k -maxrate 2500k -bufsize 5000k -g 60 \
   -c:a aac -b:a 128k -ar 44100 \
   -f flv "rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"

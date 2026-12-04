@@ -58,6 +58,7 @@ typedef struct PopState {
 	uint8_t left_edge_bg[3];
 	uint8_t right_edge_fg[3];
 	uint8_t right_edge_bg[3];
+	int16_t is_feather_fall;
 } PopState;
 #pragma pack(pop)
 
@@ -472,6 +473,7 @@ int pop_get_state(PopState* out) {
 	out->guardhp_curr = (int16_t)guardhp_curr;
 	out->next_level = (int16_t)next_level;
 	out->level_completed = (next_level != current_level) ? 1 : 0;
+	out->is_feather_fall = (int16_t)is_feather_fall;
 
 	fill_char_state(&out->kid, &Kid);
 	fill_char_state(&out->guard, &Guard);

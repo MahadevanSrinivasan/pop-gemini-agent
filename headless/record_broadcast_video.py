@@ -209,6 +209,9 @@ class _StreamingBroadcastEncoder:
     self._steps = 0
     self._deaths = 0
     self._guards_defeated = 0
+    self._level_clears = 0
+    self._in_post_clear = False
+    self._prev_render_level = int(target_level)
     self._prev_kid_alive = True
     self._prev_guard_room = 0
     self._prev_guard_alive = False
@@ -218,6 +221,16 @@ class _StreamingBroadcastEncoder:
     self._fallback_png: bytes | None = None
     self._proc: subprocess.Popen[bytes] | None = None
     self._jpeg_buf = io.BytesIO()
+
+  def mark_cleared(self) -> None:
+    """Switches HUD into post-clear celebration mode for next-level frames."""
+    self._level_clears = 1
+    self._in_post_clear = True
+    self._policy_proxy.set_forced_goal(
+        "NEXT_LEVEL",
+        confidence=1.0,
+        probs={"NEXT_LEVEL": 1.0},
+    )
 
   @property
   def frame_count(self) -> int:
@@ -298,13 +311,19 @@ class _StreamingBroadcastEncoder:
       return
     state = self._env.get_state()
     lvl = int(state.get("level", self._target_level) or self._target_level)
-    if lvl != self._target_level:
+    if not self._in_post_clear and lvl != self._target_level:
       return
+    if lvl != self._prev_render_level:
+      self._live_fog = simple_agent.SimpleFogMap()
+      self._prev_kid_alive = True
+      self._prev_guard_alive = False
+      self._prev_guard_room = 0
+      self._prev_render_level = lvl
 
     kid = state.get("kid", {})
     kid_alive = bool(isinstance(kid, Mapping) and kid.get("alive", True))
     died_now = self._prev_kid_alive and not kid_alive
-    if died_now:
+    if died_now and not self._in_post_clear:
       self._deaths += 1
     self._prev_kid_alive = kid_alive
 
@@ -312,7 +331,8 @@ class _StreamingBroadcastEncoder:
     g_alive = bool(isinstance(guard, Mapping) and guard.get("alive", False))
     g_rm = int(guard.get("room", 0) or 0) if isinstance(guard, Mapping) else 0
     if (
-        self._prev_guard_alive
+        not self._in_post_clear
+        and self._prev_guard_alive
         and not g_alive
         and g_rm == self._prev_guard_room
         and kid_alive
@@ -321,7 +341,8 @@ class _StreamingBroadcastEncoder:
     self._prev_guard_alive = g_alive
     self._prev_guard_room = g_rm
 
-    self._steps += 1
+    if not self._in_post_clear:
+      self._steps += 1
     self._live_fog.observe(state, died=died_now)
 
     rgb, w, h = self._env.get_framebuffer_rgb()
@@ -343,7 +364,7 @@ class _StreamingBroadcastEncoder:
         deaths=self._deaths,
         guards_defeated=self._guards_defeated,
         rooms_discovered=len(self._live_fog.rooms),
-        level_clears=0,
+        level_clears=self._level_clears,
         best_steps_by_level={},
     )
 
@@ -352,7 +373,7 @@ class _StreamingBroadcastEncoder:
     img.save(self._jpeg_buf, format="JPEG", quality=88)
     self._proc.stdin.write(self._jpeg_buf.getvalue())
 
-    if self._capture_samples:
+    if self._capture_samples and not self._in_post_clear:
       is_active_fight = (
           tel.goal == "FIGHT_GUARD"
           and g_alive
@@ -524,6 +545,30 @@ def record_level_broadcast(
           student_temperature=temperature,
           student_rng=random.Random(chosen_seed),
       )
+      if summary.get("cleared"):
+        st_post = bridge.get_state()
+        if int(st_post.get("level", level) or level) <= level and level < 14:
+          bridge.reset(level + 1)
+        encoder.mark_cleared()
+        tail_frames = max(1, int(round(2.0 * fps)))
+        hang_ticks = 0
+        for _ in range(tail_frames):
+          k_post = bridge.get_state().get("kid", {})
+          act_post = int(k_post.get("action", 0) or 0)
+          if act_post in (3, 4, 7):
+            bridge.send_events([{"key": "LEFTSHIFT", "down": True}])
+          elif act_post in (2, 6):
+            hang_ticks += 1
+            if hang_ticks >= 4:
+              bridge.send_events([{"key": "UP", "down": True}])
+          else:
+            bridge.send_events(
+                [{"key": "LEFTSHIFT", "down": False}, {"key": "UP", "down": False}]
+            )
+          bridge.step_ticks(1)
+        bridge.send_events(
+            [{"key": "LEFTSHIFT", "down": False}, {"key": "UP", "down": False}]
+        )
   finally:
     env.set_tick_callback(None)
     bridge.close()

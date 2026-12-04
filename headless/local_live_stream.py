@@ -34,6 +34,8 @@ from PIL import Image
 from PIL import ImageDraw
 from PIL import ImageFont
 
+from headless.eval_gate import GateResult
+from headless.eval_gate import evaluate_policy_gate
 from headless.headless_bridge import HeadlessPiBridge
 from headless.headless_env import HeadlessSDLPoPEnv
 from headless.ppo_policy import ActorCriticPolicy
@@ -93,6 +95,11 @@ flags.DEFINE_float(
     "rl_kl_beta",
     0.05,
     "KL anchor penalty coefficient pulling online updates toward --model_path.",
+)
+flags.DEFINE_boolean(
+    "rl_gate_enabled",
+    True,
+    "Require prove-before-promote eval_gate pass when --online_rl=True.",
 )
 
 _BROADCAST_W = 1280
@@ -303,6 +310,31 @@ def save_stream_checkpoint(
   )
   tmp.replace(out)
   return out
+
+
+def _clone_policy_arrays(arrays: NumpyPolicyArrays) -> NumpyPolicyArrays:
+  """Returns a deep copy of ``NumpyPolicyArrays``."""
+  return NumpyPolicyArrays(**{
+      k: v.copy() for k, v in arrays.as_dict().items()
+  })
+
+
+def _clone_optimizer(
+    opt: AdamWOptimizer, arrays: NumpyPolicyArrays
+) -> AdamWOptimizer:
+  """Returns a deep copy of ``AdamWOptimizer`` state."""
+  cloned = AdamWOptimizer(
+      arrays,
+      lr=opt.lr,
+      weight_decay=opt.weight_decay,
+      beta1=opt.beta1,
+      beta2=opt.beta2,
+      eps=opt.eps,
+  )
+  cloned.step_count = opt.step_count
+  cloned.m = {k: v.copy() for k, v in opt.m.items()}
+  cloned.v = {k: v.copy() for k, v in opt.v.items()}
+  return cloned
 
 
 def run_online_ppo_update(
@@ -771,7 +803,9 @@ class LocalFrameBroker:
     self._generation = int(generation)
     self._cond = threading.Condition()
     self._stop = False
+    self._runner_active = False
     self._viewers = 0
+    self._snapshot_wanted = False
     self._frame_seq = 0
     self._jpeg_bytes: bytes | None = None
     self._broadcast_jpeg: bytes | None = None
@@ -791,16 +825,36 @@ class LocalFrameBroker:
     """Returns configured target FPS."""
     return self._target_fps
 
+  @property
+  def active_viewers(self) -> int:
+    """Returns current number of connected MJPEG viewers."""
+    with self._cond:
+      return self._viewers
+
+  def set_runner_active(self, active: bool) -> None:
+    """Marks whether the simulation runner thread is actively ticking."""
+    with self._cond:
+      self._runner_active = bool(active)
+      if not self._runner_active:
+        self._cond.notify_all()
+
+  def should_render(self) -> bool:
+    """Returns True when >=1 viewer is connected or a JPEG snapshot is pending."""
+    with self._cond:
+      return self._viewers > 0 or self._snapshot_wanted
+
   def stop(self) -> None:
     """Signals all MJPEG stream handlers to exit."""
     with self._cond:
       self._stop = True
+      self._runner_active = False
       self._cond.notify_all()
 
   def add_viewer(self) -> int:
     """Increments the active MJPEG viewer count."""
     with self._cond:
       self._viewers += 1
+      self._cond.notify_all()
       return self._viewers
 
   def remove_viewer(self) -> int:
@@ -863,6 +917,18 @@ class LocalFrameBroker:
           dict(self._best_steps_by_level),
       )
 
+  def publish_telemetry_only(
+      self,
+      state: Mapping[str, Any],
+      rooms_discovered: int,
+  ) -> None:
+    """Updates game state and FPS telemetry without rendering or JPEG encoding."""
+    now = time.monotonic()
+    with self._cond:
+      self._state = dict(state)
+      self._rooms_discovered = max(self._rooms_discovered, int(rooms_discovered))
+      self._frame_times.append(now)
+
   def push_frame(
       self,
       jpeg_bytes: bytes,
@@ -877,6 +943,7 @@ class LocalFrameBroker:
       self._broadcast_jpeg = broadcast_jpeg
       self._state = dict(state)
       self._rooms_discovered = max(self._rooms_discovered, int(rooms_discovered))
+      self._snapshot_wanted = False
       self._frame_seq += 1
       self._frame_times.append(now)
       self._cond.notify_all()
@@ -937,6 +1004,27 @@ class LocalFrameBroker:
   def get_jpeg(self, *, broadcast: bool = False) -> bytes | None:
     """Returns latest raw or 1280x720 broadcast JPEG frame bytes."""
     with self._cond:
+      return self._broadcast_jpeg if broadcast else self._jpeg_bytes
+
+  def request_fresh_jpeg(
+      self, *, broadcast: bool = False, timeout_s: float = 0.6
+  ) -> bytes | None:
+    """Returns a live JPEG, triggering an on-demand render when idle at 0 viewers."""
+    with self._cond:
+      if self._viewers > 0 or not self._runner_active or self._stop:
+        return self._broadcast_jpeg if broadcast else self._jpeg_bytes
+      start_seq = self._frame_seq
+      self._snapshot_wanted = True
+      deadline = time.monotonic() + max(0.05, float(timeout_s))
+      while (
+          not self._stop
+          and self._runner_active
+          and self._frame_seq <= start_seq
+      ):
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+          break
+        self._cond.wait(timeout=rem)
       return self._broadcast_jpeg if broadcast else self._jpeg_bytes
 
   def wait_for_frame(
@@ -1227,7 +1315,9 @@ class LocalLiveStreamHandler(BaseHTTPRequestHandler):
     elif path == "/api/state":
       self._send_json(200, self._broker.get_state())
     elif path in ("/frame.jpg", "/broadcast.jpg"):
-      data = self._broker.get_jpeg(broadcast=(path == "/broadcast.jpg"))
+      data = self._broker.request_fresh_jpeg(
+          broadcast=(path == "/broadcast.jpg")
+      )
       if data is None:
         self._send_json(503, {"ok": False, "error": "frame not ready"})
       else:
@@ -1263,6 +1353,7 @@ class LocalPPOSimRunner:
       rl_checkpoint_path: str | Path = "models/pop_ppo_stream_live.json",
       history_out: str | Path = "data/stream_rl_history.jsonl",
       rl_kl_beta: float = _RL_KL_BETA,
+      rl_gate_enabled: bool = True,
       seed: int = 42,
   ) -> None:
     """Initializes the headless SDLPoP environment, policy, and RL state."""
@@ -1278,6 +1369,8 @@ class LocalPPOSimRunner:
     self._rl_checkpoint_path = Path(rl_checkpoint_path)
     self._history_out = Path(history_out)
     self._rl_kl_beta = max(0.0, float(rl_kl_beta))
+    self._rl_gate_enabled = bool(rl_gate_enabled and self._online_rl)
+    self._champion_baseline: GateResult | None = None
     self._rng = random.Random(seed)
 
     self._stop_event = threading.Event()
@@ -1321,9 +1414,13 @@ class LocalPPOSimRunner:
     self._prev_guard_alive = False
     self._prev_level = self._levels[0]
     self._next_tick_at = 0.0
+    self._render_enabled = True
 
     self._env.set_tick_callback(self._on_tick)
-    self._capture_and_publish(pace=False)
+    self._capture_and_publish(pace=False, force_render=True)
+    if self._broker.active_viewers == 0:
+      self._env.set_render_enabled(False)
+      self._render_enabled = False
     self._thread = threading.Thread(
         target=self._run_loop,
         name="local-ppo-12fps",
@@ -1359,6 +1456,7 @@ class LocalPPOSimRunner:
 
   def start(self) -> None:
     """Starts the background 12 FPS PPO simulation thread."""
+    self._broker.set_runner_active(True)
     self._next_tick_at = time.monotonic() + self._interval_s
     self._thread.start()
 
@@ -1412,49 +1510,63 @@ class LocalPPOSimRunner:
     self._ep_steps += 1
     self._live_fog.observe(state, died=died_now)
 
-  def _capture_and_publish(self, *, pace: bool) -> None:
-    rgb, w, h = self._env.get_framebuffer_rgb()
+  def _capture_and_publish(
+      self, *, pace: bool, force_render: bool = False
+  ) -> None:
+    need_render = force_render or self._broker.should_render()
     state = self._env.get_state()
     self._update_episode_metrics(state)
 
-    raw_jpeg = encode_rgb_to_jpeg(
-        rgb,
-        w,
-        h,
-        upscale=self._upscale,
-        jpeg_quality=self._jpeg_quality,
-    )
-    goal, probs, inf_ms, measured_fps, gen, best_map = (
-        self._broker.snapshot_hud_telemetry()
-    )
-    bc_img = render_broadcast_frame(
-        rgb,
-        w,
-        h,
-        state,
-        fog_rooms=self._live_fog.rooms,
-        ppo_goal=goal,
-        ppo_probs=probs,
-        inference_ms=inf_ms,
-        stream_fps=measured_fps or self._broker.target_fps,
-        generation=gen,
-        episode_num=self._episode_num,
-        steps=self._ep_steps,
-        deaths=self._ep_deaths,
-        guards_defeated=self._ep_guards,
-        rooms_discovered=len(self._live_fog.rooms),
-        level_clears=self._level_clears,
-        best_steps_by_level=best_map,
-    )
-    bc_buf = io.BytesIO()
-    bc_img.save(
-        bc_buf,
-        format="JPEG",
-        quality=max(1, min(95, self._jpeg_quality)),
-    )
-    self._broker.push_frame(
-        raw_jpeg, bc_buf.getvalue(), state, len(self._live_fog.rooms)
-    )
+    if need_render:
+      if not self._render_enabled:
+        self._env.set_render_enabled(True)
+        self._render_enabled = True
+        self._broker.publish_telemetry_only(state, len(self._live_fog.rooms))
+      else:
+        rgb, w, h = self._env.get_framebuffer_rgb()
+        raw_jpeg = encode_rgb_to_jpeg(
+            rgb,
+            w,
+            h,
+            upscale=self._upscale,
+            jpeg_quality=self._jpeg_quality,
+        )
+        goal, probs, inf_ms, measured_fps, gen, best_map = (
+            self._broker.snapshot_hud_telemetry()
+        )
+        bc_img = render_broadcast_frame(
+            rgb,
+            w,
+            h,
+            state,
+            fog_rooms=self._live_fog.rooms,
+            ppo_goal=goal,
+            ppo_probs=probs,
+            inference_ms=inf_ms,
+            stream_fps=measured_fps or self._broker.target_fps,
+            generation=gen,
+            episode_num=self._episode_num,
+            steps=self._ep_steps,
+            deaths=self._ep_deaths,
+            guards_defeated=self._ep_guards,
+            rooms_discovered=len(self._live_fog.rooms),
+            level_clears=self._level_clears,
+            best_steps_by_level=best_map,
+        )
+        bc_buf = io.BytesIO()
+        bc_img.save(
+            bc_buf,
+            format="JPEG",
+            quality=max(1, min(95, self._jpeg_quality)),
+        )
+        self._broker.push_frame(
+            raw_jpeg, bc_buf.getvalue(), state, len(self._live_fog.rooms)
+        )
+    else:
+      if self._render_enabled:
+        self._env.set_render_enabled(False)
+        self._render_enabled = False
+      self._broker.publish_telemetry_only(state, len(self._live_fog.rooms))
 
     if pace:
       now = time.monotonic()
@@ -1533,9 +1645,25 @@ class LocalPPOSimRunner:
         ep_temp = (
             compute_stream_temperature(self._generation)
             if self._online_rl
-            else 0.0
+            else 0.3
         )
         traj: list[dict[str, Any]] = []
+
+        def _on_goal_selected(
+            goal: str,
+            skill: str,
+            probs: dict[str, float],
+            confidence: float,
+            latency_ms: float,
+        ) -> None:
+          del skill
+          self._broker.update_policy_telemetry(
+              goal=goal,
+              confidence=confidence,
+              latency_ms=latency_ms,
+              rooms_discovered=len(self._live_fog.rooms),
+              probs=probs,
+          )
 
         summary = simple_agent.run_episode(
             bridge_proxy,
@@ -1550,6 +1678,7 @@ class LocalPPOSimRunner:
             rl_trajectory_out=traj if self._online_rl else None,
             reward_fn=reward_fn,
             adaptive_temp=True,
+            on_goal_selected=_on_goal_selected,
         )
 
         cleared = bool(summary.get("cleared"))
@@ -1577,29 +1706,104 @@ class LocalPPOSimRunner:
           batch_episodes += 1
           if batch_episodes >= self._rl_batch_episodes:
             if pending_segments:
-              metrics = run_online_ppo_update(
-                  self._arrays,
-                  self._optimizer,
-                  pending_segments,
-                  ref_arrays=self._ref_arrays,
-                  kl_beta=self._rl_kl_beta,
-                  rng=self._rng,
-              )
-              self._arrays.sync_to_policy(self._policy)
-              self._generation += 1
-              save_stream_checkpoint(
-                  self._rl_checkpoint_path, self._policy, self._generation
-              )
-              self._last_rl_metrics = {
-                  "generation": self._generation,
-                  "approx_kl": round(metrics.get("approx_kl", 0.0), 5),
-                  "ref_kl": round(metrics.get("ref_kl", 0.0), 5),
-                  "entropy": round(metrics.get("entropy", 0.0), 5),
-                  "pg_loss": round(metrics.get("pg_loss", 0.0), 5),
-                  "vf_loss": round(metrics.get("vf_loss", 0.0), 5),
-                  "decisions": int(metrics.get("decisions", 0)),
-                  "updated_utc": datetime.now(timezone.utc).isoformat(),
-              }
+              if self._rl_gate_enabled:
+                if self._champion_baseline is None:
+                  try:
+                    self._champion_baseline = evaluate_policy_gate(
+                        self._policy,
+                        self._levels,
+                        episodes_per_level=2,
+                        max_steps=max(200, self._max_steps),
+                        temperature=0.2,
+                        seed=42,
+                    )
+                  finally:
+                    self._env.set_render_enabled(self._render_enabled)
+                cand_arrays = _clone_policy_arrays(self._arrays)
+                cand_optimizer = _clone_optimizer(self._optimizer, cand_arrays)
+                metrics = run_online_ppo_update(
+                    cand_arrays,
+                    cand_optimizer,
+                    pending_segments,
+                    ref_arrays=self._ref_arrays,
+                    kl_beta=self._rl_kl_beta,
+                    rng=self._rng,
+                )
+                cand_policy = ActorCriticPolicy(
+                    self._policy.to_dict(decimals=12)
+                )
+                cand_arrays.sync_to_policy(cand_policy)
+                try:
+                  gate = evaluate_policy_gate(
+                      cand_policy,
+                      self._levels,
+                      episodes_per_level=2,
+                      max_steps=max(200, self._max_steps),
+                      temperature=0.2,
+                      seed=42,
+                      baseline=self._champion_baseline,
+                  )
+                finally:
+                  self._env.set_render_enabled(self._render_enabled)
+                if gate.passed:
+                  self._arrays = cand_arrays
+                  self._optimizer = cand_optimizer
+                  self._arrays.sync_to_policy(self._policy)
+                  self._champion_baseline = gate
+                  self._generation += 1
+                  save_stream_checkpoint(
+                      self._rl_checkpoint_path, self._policy, self._generation
+                  )
+                  gate_status = "PROMOTED"
+                else:
+                  gate_status = "REJECTED"
+                self._last_rl_metrics = {
+                    "generation": self._generation,
+                    "approx_kl": round(metrics.get("approx_kl", 0.0), 5),
+                    "ref_kl": round(metrics.get("ref_kl", 0.0), 5),
+                    "entropy": round(metrics.get("entropy", 0.0), 5),
+                    "pg_loss": round(metrics.get("pg_loss", 0.0), 5),
+                    "vf_loss": round(metrics.get("vf_loss", 0.0), 5),
+                    "decisions": int(metrics.get("decisions", 0)),
+                    "gate_status": gate_status,
+                    "gate_clear_rate": round(gate.overall_clear_rate, 4),
+                    "gate_avg_deaths": round(gate.avg_deaths, 4),
+                    "gate_reason": gate.reason,
+                    "updated_utc": datetime.now(timezone.utc).isoformat(),
+                }
+                logging.info(
+                    "Eval gate %s gen=%d clear=%.3f deaths=%.2f (%s)",
+                    gate_status,
+                    self._generation,
+                    gate.overall_clear_rate,
+                    gate.avg_deaths,
+                    gate.reason,
+                )
+              else:
+                metrics = run_online_ppo_update(
+                    self._arrays,
+                    self._optimizer,
+                    pending_segments,
+                    ref_arrays=self._ref_arrays,
+                    kl_beta=self._rl_kl_beta,
+                    rng=self._rng,
+                )
+                self._arrays.sync_to_policy(self._policy)
+                self._generation += 1
+                save_stream_checkpoint(
+                    self._rl_checkpoint_path, self._policy, self._generation
+                )
+                self._last_rl_metrics = {
+                    "generation": self._generation,
+                    "approx_kl": round(metrics.get("approx_kl", 0.0), 5),
+                    "ref_kl": round(metrics.get("ref_kl", 0.0), 5),
+                    "entropy": round(metrics.get("entropy", 0.0), 5),
+                    "pg_loss": round(metrics.get("pg_loss", 0.0), 5),
+                    "vf_loss": round(metrics.get("vf_loss", 0.0), 5),
+                    "decisions": int(metrics.get("decisions", 0)),
+                    "gate_status": "PROMOTED",
+                    "updated_utc": datetime.now(timezone.utc).isoformat(),
+                }
             pending_segments.clear()
             batch_episodes = 0
 
@@ -1632,6 +1836,7 @@ class LocalPPOSimRunner:
             },
             "kl_div": float(self._last_rl_metrics.get("approx_kl", 0.0)),
             "entropy": float(self._last_rl_metrics.get("entropy", 0.0)),
+            "gate_status": str(self._last_rl_metrics.get("gate_status", "")),
         })
         logging.info(
             "Local PPO gen=%d ep=%d L%d: cleared=%s steps=%d rooms=%d deaths=%d bonus=%.2f",
@@ -1668,6 +1873,7 @@ def create_local_stream_app(
     rl_checkpoint_path: str | Path = "models/pop_ppo_stream_live.json",
     history_out: str | Path = "data/stream_rl_history.jsonl",
     rl_kl_beta: float = _RL_KL_BETA,
+    rl_gate_enabled: bool = True,
 ) -> tuple[LocalLiveStreamServer, LocalFrameBroker, LocalPPOSimRunner]:
   """Creates the HTTP server, frame broker, and 12 FPS PPO runner."""
   broker = LocalFrameBroker(target_fps=fps, online_rl=online_rl)
@@ -1684,6 +1890,7 @@ def create_local_stream_app(
       rl_checkpoint_path=rl_checkpoint_path,
       history_out=history_out,
       rl_kl_beta=rl_kl_beta,
+      rl_gate_enabled=rl_gate_enabled,
   )
   handler_cls = partial(LocalLiveStreamHandler, broker=broker)
   server = LocalLiveStreamServer((host, port), handler_cls)
@@ -1708,6 +1915,7 @@ def main(argv: list[str]) -> None:
       rl_checkpoint_path=FLAGS.rl_checkpoint_path,
       history_out=FLAGS.history_out,
       rl_kl_beta=FLAGS.rl_kl_beta,
+      rl_gate_enabled=FLAGS.rl_gate_enabled,
   )
 
   def _shutdown(_signum: int, _frame: Any) -> None:

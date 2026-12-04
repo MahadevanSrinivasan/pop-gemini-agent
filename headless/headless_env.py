@@ -95,6 +95,7 @@ class _PopState(ctypes.Structure):
       ("left_edge_bg", ctypes.c_uint8 * 3),
       ("right_edge_fg", ctypes.c_uint8 * 3),
       ("right_edge_bg", ctypes.c_uint8 * 3),
+      ("is_feather_fall", ctypes.c_int16),
   ]
 
 
@@ -111,6 +112,8 @@ def _tile_char(fg_byte: int, bg_byte: int) -> str:
       return "+"
     if ptype == 2:
       return "H"
+    if ptype == 3:
+      return "F"
     if ptype == 5:
       return "-"
     return "~"
@@ -587,6 +590,7 @@ class HeadlessSDLPoPEnv:
         "hitp_curr": int(s.hitp_curr),
         "hitp_max": int(s.hitp_max),
         "guardhp_curr": guardhp_curr,
+        "is_feather_fall": int(s.is_feather_fall),
         "kid": kid,
         "guard": guard,
         "room_links": room_links,

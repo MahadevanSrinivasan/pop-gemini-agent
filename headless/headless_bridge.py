@@ -248,6 +248,8 @@ def _tile_char(fg_byte: int, bg_byte: int) -> str:
       return "+"
     if ptype == 2:
       return "H"
+    if ptype == 3:
+      return "F"
     if ptype == 5:
       return "-"
     return "~"
@@ -278,12 +280,18 @@ def _is_at_tile_edge(k: Mapping[str, Any], dir_str: str) -> bool:
   ) or (dir_str == "L" and x_in_tile <= 5)
 
 
+class _LevelAdvanced(Exception):
+  """Internal signal raised when a skill tick triggers a level clear."""
+
+
 class HeadlessPiBridge:
   """Drop-in headless replacement for `PiBridgeClient` over `HeadlessSDLPoPEnv`.
 
   Translates all keyboard events, macros, and closed-loop motor skills into
   exact 12 Hz SDLPoP physics ticks with zero `time.sleep` calls.
   """
+
+  _is_headless_bridge: bool = True
 
   def __init__(
       self,
@@ -312,6 +320,7 @@ class HeadlessPiBridge:
     }
     self._total_ticks = 0
     self._quicksave: bytes | None = None
+    self._in_skill_level: int | None = None
     self._env.reset(self._current_level)
 
   @property
@@ -412,7 +421,18 @@ class HeadlessPiBridge:
           self._release_all()
           self._current_level = nxt
           self._env.reset(nxt)
+        if (
+            self._in_skill_level is not None
+            and self._current_level != self._in_skill_level
+        ):
+          raise _LevelAdvanced()
         break
+      if (
+          rc == 1
+          and self._in_skill_level is not None
+          and self._env.level_completed
+      ):
+        raise _LevelAdvanced()
 
   def step_ticks(self, ticks: int) -> None:
     """Advances `ticks` physics steps using currently held keys."""
@@ -536,6 +556,7 @@ class HeadlessPiBridge:
     ticks_start = self._total_ticks
     before = self._env.get_state()
     telemetry: dict[str, Any] | None = None
+    self._in_skill_level = int(before["level"])
 
     try:
       if name == "walk_to":
@@ -614,7 +635,10 @@ class HeadlessPiBridge:
         )
       else:
         raise ValueError(f"unknown skill: {skill!r}")
+    except _LevelAdvanced:
+      status, reason = "ok", "level_cleared"
     finally:
+      self._in_skill_level = None
       self._release_all()
 
     after = self._env.get_state()
@@ -657,6 +681,7 @@ class HeadlessPiBridge:
         "hitp_curr": int(raw.hitp_curr),
         "hitp_max": int(raw.hitp_max),
         "guardhp_curr": int(raw.guardhp_curr),
+        "is_feather_fall": int(raw.is_feather_fall),
         "kid": _char_dict(raw.kid),
         "guard_full": _char_dict(raw.guard),
         "links": {
@@ -717,6 +742,25 @@ class HeadlessPiBridge:
       below_tid, _ = self._tile_at(raw, room, row + 1, col)
       return below_tid in (0, 2, 9)
     return False
+
+  def _is_safe_loose_drop_target(
+      self,
+      raw: _PopState,
+      room: int,
+      row: int,
+      col: int,
+      target_col: int,
+      tile_id: int,
+  ) -> bool:
+    if col != target_col or tile_id != 11 or row != 0:
+      return False
+    b1_tid, _ = self._tile_at(raw, room, 1, col)
+    b2_tid, b2_bg = self._tile_at(raw, room, 2, col)
+    return (
+        b1_tid in (0, 9)
+        and b2_tid not in (0, 2, 9)
+        and not _is_blocking(b2_tid, b2_bg)
+    )
 
   def _is_safe_border_drop(
       self, raw: _PopState, room: int, row: int, col: int, tile_id: int
@@ -935,6 +979,12 @@ class HeadlessPiBridge:
     self._turn_to(step_dir)
     waited_ticks = 0
     if not on_tile:
+      kc0 = self._snap()["kid"]
+      if kc0["col"] == ch_col - step_delta:
+        x_t0 = (kc0["x"] - 58) % 14
+        if (step_dir == "L" and x_t0 >= 9) or (step_dir == "R" and x_t0 <= 4):
+          self._careful_step(step_dir, hold_s=0.05, shift_tail_s=0.22)
+          self._wait_true_idle(0.75)
       snap_c, waited_ticks = self._wait_chomper_safe(
           start_room, start_row, ch_col
       )
@@ -1146,7 +1196,7 @@ class HeadlessPiBridge:
         best_prog_x = kid["x"]
         blocked_streak = 0
         checked_gates: set[int] = set()
-        while self._total_ticks - t_start < max_step_ticks:
+        while self._total_ticks - t_start < max_step_ticks and stuck_steps < 20:
           snap = self._snap()
           k = snap["kid"]
           if not k["alive"]:
@@ -1159,7 +1209,9 @@ class HeadlessPiBridge:
             return "stopped", "pit_edge"
           step_dir = "R" if safe_target > k["col"] else "L"
           step_delta = 1 if step_dir == "R" else -1
-          cur_t, _ = self._tile_at(snap["raw"], start_room, start_row, k["col"])
+          cur_t, cur_b = self._tile_at(
+              snap["raw"], start_room, start_row, k["col"]
+          )
           if cur_t == 18:
             cst, crs, cw = self._cross_chomper_tile(
                 start_room, start_row, k["col"], step_dir, on_tile=True
@@ -1200,7 +1252,7 @@ class HeadlessPiBridge:
               return "reached", "room_changed"
             if k["row"] != start_row:
               return "stopped", "row_changed"
-            cur_t, _ = self._tile_at(
+            cur_t, cur_b = self._tile_at(
                 snap["raw"], start_room, start_row, k["col"]
             )
             nt, nb = self._tile_at(
@@ -1209,6 +1261,7 @@ class HeadlessPiBridge:
           next_blocked = (
               _is_blocking(nt, nb)
               or (nt == 4 and nb < 112)
+              or (step_delta == 1 and cur_t == 4 and cur_b < 112)
               or (step_delta == -1 and nt in (7, 12))
               or (step_delta == 1 and cur_t in (7, 12))
           )
@@ -1398,7 +1451,8 @@ class HeadlessPiBridge:
       pit_hit = False
       self._set_key(dir_key, True)
       try:
-        while self._total_ticks - t_start < cross_ticks:
+        hard_deadline = self._total_ticks + cross_ticks * 3
+        while self._total_ticks - t_start < cross_ticks and self._total_ticks < hard_deadline:
           self._step_ticks(1)
           snap = self._snap()
           k = snap["kid"]
@@ -1408,9 +1462,28 @@ class HeadlessPiBridge:
             return "reached", "room_changed"
           if k["row"] != start_row:
             return "stopped", "row_changed"
-          nt, _ = self._tile_at(
+          nt, nb = self._tile_at(
               snap["raw"], start_room, start_row, k["col"] + delta
           )
+          if nt == 4 and 0 < nb < 112 and 0 <= k["col"] + delta < 10:
+            self._set_key(dir_key, False)
+            opened, gw = self._wait_opening_gate(
+                start_room, start_row, k["col"] + delta
+            )
+            t_start += gw
+            snap = self._snap()
+            k = snap["kid"]
+            if not k["alive"]:
+              return "stopped", "died"
+            if k["room"] != start_room:
+              return "reached", "room_changed"
+            if k["row"] != start_row:
+              return "stopped", "row_changed"
+            last_x = k["x"]
+            last_move_tick = self._total_ticks
+            self._set_key(dir_key, True)
+            if opened:
+              continue
           if self._is_walk_hazard(
               snap["raw"], start_room, start_row, k["col"] + delta, nt
           ) and not self._is_safe_border_drop(
@@ -1420,7 +1493,38 @@ class HeadlessPiBridge:
             break
           ch_next = k["col"] + delta
           ch_two = k["col"] + 2 * delta
+          ch_three = k["col"] + 3 * delta
           if (
+              0 <= ch_next < 10
+              and self._tile_at(snap["raw"], start_room, start_row, ch_next)[0]
+              == 18
+          ):
+            _, ch_bg = self._tile_at(
+                snap["raw"], start_room, start_row, ch_next
+            )
+            has_second_chomper = (
+                0 <= ch_three < 10
+                and self._tile_at(snap["raw"], start_room, start_row, ch_three)[0]
+                == 18
+            )
+            if has_second_chomper or not _chomper_safe(ch_bg):
+              self._set_key(dir_key, False)
+              if k["action"] == 1:
+                self._set_key("LEFTSHIFT", True)
+                self._step_ticks(3)
+                self._set_key("LEFTSHIFT", False)
+              self._wait_true_idle(0.35)
+              cst, crs, cw = self._cross_chomper_tile(
+                  start_room, start_row, ch_next, dir_str, on_tile=False
+              )
+              t_start += cw
+              if cst != "ok":
+                return cst, crs
+              last_x = self._snap()["kid"]["x"]
+              last_move_tick = self._total_ticks
+              self._set_key(dir_key, True)
+              continue
+          elif (
               0 <= ch_two < 10
               and self._tile_at(snap["raw"], start_room, start_row, ch_two)[0]
               == 18
@@ -1428,6 +1532,10 @@ class HeadlessPiBridge:
             _, ch_bg = self._tile_at(snap["raw"], start_room, start_row, ch_two)
             if not _chomper_safe(ch_bg, two_away=True):
               self._set_key(dir_key, False)
+              if k["action"] == 1:
+                self._set_key("LEFTSHIFT", True)
+                self._step_ticks(3)
+                self._set_key("LEFTSHIFT", False)
               self._wait_true_idle(0.35)
               snap_c = self._snap()
               if not snap_c["kid"]["alive"]:
@@ -1436,28 +1544,13 @@ class HeadlessPiBridge:
                 self._turn_to(dir_str)
                 self._careful_step(dir_str, hold_s=0.10)
                 self._wait_true_idle(0.35)
-              _, wt = self._wait_chomper_safe(start_room, start_row, ch_two)
-              t_start += wt + 4
-              last_move_tick = self._total_ticks
-              self._set_key(dir_key, True)
-              continue
-          elif (
-              0 <= ch_next < 10
-              and self._tile_at(snap["raw"], start_room, start_row, ch_next)[0]
-              == 18
-          ):
-            _, ch_bg = self._tile_at(
-                snap["raw"], start_room, start_row, ch_next
-            )
-            if not _chomper_safe(ch_bg):
-              self._set_key(dir_key, False)
-              self._wait_true_idle(0.35)
-              snap_c, wt = self._wait_chomper_safe(
-                  start_room, start_row, ch_next
+              cst, crs, cw = self._cross_chomper_tile(
+                  start_room, start_row, ch_two, dir_str, on_tile=False
               )
-              t_start += wt + 4
-              if not snap_c["kid"]["alive"]:
-                return "stopped", "died"
+              t_start += cw
+              if cst != "ok":
+                return cst, crs
+              last_x = self._snap()["kid"]["x"]
               last_move_tick = self._total_ticks
               self._set_key(dir_key, True)
               continue
@@ -1503,7 +1596,11 @@ class HeadlessPiBridge:
     pit_col = None
     for c in range(kid["col"] + delta, target_col + delta, delta):
       tid, _ = self._tile_at(snap["raw"], start_room, start_row, c)
-      if self._is_walk_hazard(snap["raw"], start_room, start_row, c, tid):
+      if self._is_walk_hazard(
+          snap["raw"], start_room, start_row, c, tid
+      ) and not self._is_safe_loose_drop_target(
+          snap["raw"], start_room, start_row, c, target_col, tid
+      ):
         safe_target = c - delta
         pit_clamped = True
         pit_col = c
@@ -1726,6 +1823,17 @@ class HeadlessPiBridge:
         return "stopped", "row_changed"
       if k["col"] == safe_target:
         cur_tile = self._tile_at(snap["raw"], start_room, start_row, k["col"])[0]
+        if self._is_safe_loose_drop_target(
+            snap["raw"], start_room, start_row, k["col"], target_col, cur_tile
+        ):
+          snap_l = self._wait_settled(1.8)
+          kl = snap_l["kid"]
+          if not kl["alive"]:
+            return "stopped", "died"
+          if kl["room"] != start_room:
+            return "stopped", "room_changed"
+          if kl["row"] != start_row:
+            return "stopped", "row_changed"
         if k["action"] != 0 and cur_tile != 11:
           snap = self._wait_true_idle(0.45)
           k = snap["kid"]
@@ -1745,7 +1853,7 @@ class HeadlessPiBridge:
 
       step_dir = "R" if safe_target > k["col"] else "L"
       step_delta = 1 if step_dir == "R" else -1
-      cur_t, _ = self._tile_at(snap["raw"], start_room, start_row, k["col"])
+      cur_t, cur_b = self._tile_at(snap["raw"], start_room, start_row, k["col"])
       if cur_t == 18:
         cst, crs, cw = self._cross_chomper_tile(
             start_room, start_row, k["col"], step_dir, on_tile=True
@@ -1761,6 +1869,14 @@ class HeadlessPiBridge:
       if (
           self._is_walk_hazard(
               snap["raw"], start_room, start_row, k["col"] + step_delta, nt
+          )
+          and not self._is_safe_loose_drop_target(
+              snap["raw"],
+              start_room,
+              start_row,
+              k["col"] + step_delta,
+              target_col,
+              nt,
           )
           and at_tile_edge
       ):
@@ -1779,13 +1895,14 @@ class HeadlessPiBridge:
           return "stopped", "room_changed"
         if k["row"] != start_row:
           return "stopped", "row_changed"
-        cur_t, _ = self._tile_at(snap["raw"], start_room, start_row, k["col"])
+        cur_t, cur_b = self._tile_at(snap["raw"], start_room, start_row, k["col"])
         nt, nb = self._tile_at(
             snap["raw"], start_room, start_row, k["col"] + step_delta
         )
       next_blocked = (
           _is_blocking(nt, nb)
           or (nt == 4 and nb < 112)
+          or (step_delta == 1 and cur_t == 4 and cur_b < 112)
           or (step_delta == -1 and nt in (7, 12))
           or (step_delta == 1 and cur_t in (7, 12))
       )
@@ -1811,6 +1928,25 @@ class HeadlessPiBridge:
       if kp_now["row"] != start_row:
         return "stopped", "row_changed"
       if kp_now["col"] == safe_target:
+        cur_tile = self._tile_at(
+            snap_p["raw"], start_room, start_row, kp_now["col"]
+        )[0]
+        if self._is_safe_loose_drop_target(
+            snap_p["raw"],
+            start_room,
+            start_row,
+            kp_now["col"],
+            target_col,
+            cur_tile,
+        ):
+          snap_l = self._wait_settled(1.8)
+          kl = snap_l["kid"]
+          if not kl["alive"]:
+            return "stopped", "died"
+          if kl["room"] != start_room:
+            return "stopped", "room_changed"
+          if kl["row"] != start_row:
+            return "stopped", "row_changed"
         return (
             ("stopped", "pit_edge")
             if pit_clamped
@@ -2429,7 +2565,16 @@ class HeadlessPiBridge:
           )
           t0, _ = self._tile_at(snap["raw"], room_below, 0, pit_col)
           t1, bg1 = self._tile_at(snap["raw"], room_below, 1, pit_col)
-          r1_safe = t1 not in (0, 2, 9, 11) and not _is_blocking(t1, bg1)
+          t2, bg2 = self._tile_at(snap["raw"], room_below, 2, pit_col)
+          r1_safe = (
+              t1 not in (0, 2, 9, 11) and not _is_blocking(t1, bg1)
+          ) or (
+              t1 in (0, 9)
+              and k["room"] == room_below
+              and int(snap.get("hitp_curr", 0) or 0) >= 2
+              and t2 not in (0, 2, 9, 11)
+              and not _is_blocking(t2, bg2)
+          )
           gf = snap["guard_full"]
           guard_danger = (
               gf["alive"]
@@ -2437,10 +2582,11 @@ class HeadlessPiBridge:
               and gf["row"] in ((0,) if t0 not in (0, 2, 9, 11) else (0, 1))
               and snap["have_sword"] == 0
           )
+          feather_active = int(snap.get("is_feather_fall", 0) or 0) > 0
           if (
               room_below <= 0
               or t0 in (2, 11)
-              or (t0 in (0, 9) and not r1_safe)
+              or (t0 in (0, 9) and not r1_safe and not feather_active)
               or guard_danger
           ):
             unsafe_drop = True
@@ -2479,6 +2625,40 @@ class HeadlessPiBridge:
       if not k["alive"]:
         return "failed", "died"
 
+      if hung and start_row == 0 and k["alive"]:
+        t1_p, _ = self._tile_at(snap["raw"], start_room, 1, pit_col)
+        t2_p, _ = self._tile_at(snap["raw"], start_room, 2, pit_col)
+        t2_s, b2_s = self._tile_at(snap["raw"], start_room, 2, edge_col)
+        if (
+            t1_p in (0, 9)
+            and t2_p in (0, 9)
+            and t2_s not in (0, 2, 9, 11)
+            and not _is_blocking(t2_s, b2_s)
+        ):
+          try:
+            self._step_ticks(2)
+            self._set_key("LEFTSHIFT", True)
+            up_grab = False
+            for _ in range(30):
+              self._step_ticks(1)
+              kg = self._snap()["kid"]
+              if not kg["alive"]:
+                return "failed", "died"
+              if kg["action"] in (2, 6) and not up_grab:
+                self._set_key("UP", True)
+                up_grab = True
+              elif up_grab and kg["action"] not in (2, 6):
+                self._set_key("UP", False)
+                self._set_key("LEFTSHIFT", False)
+                up_grab = False
+                if kg["action"] == 0 and kg["fall_y"] == 0:
+                  return "ok", "dropped"
+              elif kg["action"] == 0 and kg["fall_y"] == 0 and kg["row"] >= 2:
+                return "ok", "dropped"
+          finally:
+            self._set_key("UP", False)
+            self._set_key("LEFTSHIFT", False)
+
       if (
           hung
           or climbing
@@ -2486,7 +2666,8 @@ class HeadlessPiBridge:
           or k["room"] != cur_room
           or k["y"] > start_y + 8
       ):
-        for _ in range(_sec_to_ticks(2.2)):
+        drop_wait_s = 8.0 if int(snap.get("is_feather_fall", 0) or 0) > 0 else 2.2
+        for _ in range(_sec_to_ticks(drop_wait_s)):
           self._step_ticks(1)
           snap = self._snap()
           k = snap["kid"]
@@ -2503,7 +2684,8 @@ class HeadlessPiBridge:
                 ("ok", "dropped") if snap["kid"]["alive"] else ("failed", "died")
             )
 
-        snap = self._wait_settled(0.8)
+        settle_s = 4.0 if int(snap.get("is_feather_fall", 0) or 0) > 0 else 0.8
+        snap = self._wait_settled(settle_s)
         k = snap["kid"]
         if not k["alive"]:
           return "failed", "died"
@@ -2632,6 +2814,7 @@ class HeadlessPiBridge:
     pit_w = 0
     short_runway = False
     has_close_plate_ahead = False
+    adj_runway_room = 0
     opp_dir = "L" if dir_str == "R" else "R"
     if pit_col is not None:
       if pit_col == start_col:
@@ -2793,10 +2976,25 @@ class HeadlessPiBridge:
               and not _is_blocking(adj_bt, adj_bbg)
           )
           edge_wall = no_link or _is_blocking(adj_bt, adj_bbg)
+          adj_target_rm = snap["links"].get(
+              "left" if back_col == 0 else "right", 0
+          )
+          need_adj_runway = (
+              bt_safe
+              and adj_safe
+              and (
+                  (back_col == 0 and abs(edge_px - 66) < 28)
+                  or (back_col == 9 and abs(edge_px - 190) < 28)
+              )
+          )
           max_rx = (
               (196 if (no_link and not _is_blocking(bt_0, bbg_0)) else 195)
               if edge_wall
-              else (190 if (bt_safe and adj_safe) else 179)
+              else (
+                  206
+                  if need_adj_runway
+                  else (190 if (bt_safe and adj_safe) else 179)
+              )
           )
           min_lx = (
               (58 if (no_link and not _is_blocking(bt_0, bbg_0)) else 60)
@@ -2804,7 +3002,11 @@ class HeadlessPiBridge:
               else (
                   58
                   if (no_link and not _is_blocking(bt_0, bbg_0))
-                  else (66 if (bt_safe and adj_safe) else 72)
+                  else (
+                      50
+                      if need_adj_runway
+                      else (66 if (bt_safe and adj_safe) else 72)
+                  )
               )
           )
           prev_bx = None
@@ -2839,6 +3041,14 @@ class HeadlessPiBridge:
               self._careful_step(b_opp, hold_s=0.12)
             snap = self._wait_true_idle(0.45)
             if snap["kid"]["room"] != start_room:
+              if (
+                  adj_safe
+                  and snap["kid"]["room"] == adj_target_rm
+                  and snap["kid"]["row"] == start_row
+                  and snap["kid"]["alive"]
+              ):
+                adj_runway_room = snap["kid"]["room"]
+                break
               return "stopped", "room_changed"
       edge_x = 58 + (edge_col + (1 if dir_str == "L" else 0)) * 14
       if not short_runway and not (
@@ -2876,13 +3086,14 @@ class HeadlessPiBridge:
       snap = self._turn_to(dir_str)
       if snap["kid"]["action"] != 0 or snap["kid"]["curr_seq"] != 6563:
         snap = self._wait_true_idle(0.20 if fast else 0.35)
-    if snap["kid"]["room"] != start_room:
+    if snap["kid"]["room"] not in (start_room, adj_runway_room):
       return "stopped", "room_changed"
     if snap["kid"]["row"] != start_row:
       return "stopped", "row_changed"
 
     max_ticks = _sec_to_ticks(timeout)
     t_start = self._total_ticks
+    entered_start_room = snap["kid"]["room"] == start_room
     self._set_key(dir_key, True)
     try:
       jumped = False
@@ -2892,6 +3103,8 @@ class HeadlessPiBridge:
         k = snap["kid"]
         if not k["alive"]:
           return "failed", "died"
+        if k["room"] == start_room:
+          entered_start_room = True
         if k["room"] == start_room and k["row"] > start_row:
           return "ok", "jumped_dropped_row"
 
@@ -2911,9 +3124,13 @@ class HeadlessPiBridge:
                 38
                 if pit_is_mirror
                 else (
-                    10
-                    if has_close_plate_ahead
-                    else (25 if pit_w >= 4 else 24)
+                    16
+                    if pit_is_plate
+                    else (
+                        10
+                        if has_close_plate_ahead
+                        else (25 if pit_w >= 4 else 24)
+                    )
                 )
             )
             frame_ok = (
@@ -2930,9 +3147,10 @@ class HeadlessPiBridge:
                 )
             )
             reached_edge = (
-                (k["room"] != start_room)
+                (entered_start_room and k["room"] != start_room)
                 or (
-                    run_ticks >= _sec_to_ticks(0.25)
+                    entered_start_room
+                    and run_ticks >= _sec_to_ticks(0.25)
                     and k["action"] == 1
                     and frame_ok
                     and (
@@ -2941,8 +3159,11 @@ class HeadlessPiBridge:
                     )
                 )
                 or (
-                    (dir_str == "L" and k["x"] <= left_lip + 2)
-                    or (dir_str == "R" and k["x"] >= right_lip - 2)
+                    entered_start_room
+                    and (
+                        (dir_str == "L" and k["x"] <= left_lip + 2)
+                        or (dir_str == "R" and k["x"] >= right_lip - 2)
+                    )
                 )
             )
             launch_ready = reached_edge or run_ticks >= _sec_to_ticks(2.2)
@@ -3007,7 +3228,7 @@ class HeadlessPiBridge:
 
     snap = self._sheathe_if_drawn()
     if snap["kid"]["action"] != 0:
-      snap = self._wait_true_idle(0.30 if fast else 0.75)
+      snap = self._wait_true_idle(0.15 if fast else 0.75)
     k = snap["kid"]
     if not k["alive"]:
       return "failed", "died"
@@ -3103,8 +3324,12 @@ class HeadlessPiBridge:
                     == 11
                 )
             ):
-              if (dir_str == "L" and x_lip <= 8) or (
-                  dir_str == "R" and x_lip >= 10
+              if (
+                  dir_str == "L"
+                  and x_lip <= (10 if (fast and pit_tid == 6) else 8)
+              ) or (
+                  dir_str == "R"
+                  and x_lip >= (8 if (fast and pit_tid == 6) else 10)
               ):
                 break
             elif (dir_str == "L" and x_lip <= (6 if is_two_tile else 9)) or (
@@ -3127,16 +3352,22 @@ class HeadlessPiBridge:
               self._tap_step_no_shift(dir_str, hold_s=0.08)
             else:
               big_gap = fast and (
-                  (dir_str == "L" and x_lip >= 10)
-                  or (dir_str == "R" and x_lip <= 8)
+                  (
+                      pit_tid not in (6, 11)
+                      and ((dir_str == "L" and x_lip >= 10) or (dir_str == "R" and x_lip <= 8))
+                  )
+                  or (
+                      pit_tid == 6
+                      and ((dir_str == "L" and x_lip >= 13) or (dir_str == "R" and x_lip <= 5))
+                  )
               )
               self._careful_step(
                   dir_str,
                   hold_s=0.11 if big_gap else 0.08,
-                  shift_tail_s=0.14 if fast else 0.20,
+                  shift_tail_s=0.20,
                   pre_sleep_s=0.08,
               )
-            after_k = self._wait_true_idle(0.09 if fast else 0.55)["kid"]
+            after_k = self._wait_true_idle(0.35 if fast else 0.55)["kid"]
             if not after_k["alive"]:
               return "failed", "died"
             if after_k["room"] != start_room:
@@ -3196,8 +3427,8 @@ class HeadlessPiBridge:
         and not solid_2tile
     )
     snap = self._turn_to(dir_str)
-    if not fast and snap["kid"]["action"] != 0:
-      snap = self._wait_true_idle(0.55)
+    if snap["kid"]["action"] != 0:
+      snap = self._wait_true_idle(0.35 if fast else 0.55)
     start_room = snap["kid"]["room"]
     start_row = snap["kid"]["row"]
 
@@ -3251,7 +3482,11 @@ class HeadlessPiBridge:
       self._wait_settled(0.45)
     elif self._snap()["kid"]["action"] != 0:
       if fast:
-        self._wait_settled(0.70 if solid_2tile else 0.35)
+        for _ in range(_sec_to_ticks(0.95)):
+          self._step_ticks(1)
+          jk = self._snap()["kid"]
+          if not jk["alive"] or jk["action"] == 0 or jk["frame"] == 31 or jk["row"] != start_row:
+            break
       else:
         self._step_ticks(_sec_to_ticks(0.15))
         self._wait_true_idle(0.95)
@@ -3458,15 +3693,17 @@ class HeadlessPiBridge:
         def _parry_and_strike(
             parry_hold_s: float,
         ) -> tuple[dict[str, Any], tuple[str, str, dict[str, Any]] | None]:
+          was_striking = snap["guard_full"]["frame"] in (151, 152, 153, 162, 168)
           s_now, res_now = _parry_active_strike()
           if res_now is not None:
             return s_now, res_now
-          s_now, res_now = _pulse("UP", parry_hold_s, 0.0)
-          if res_now is not None:
-            return s_now, res_now
-          s_now, res_now = _parry_active_strike(s_now)
-          if res_now is not None:
-            return s_now, res_now
+          if not was_striking and s_now["kid"]["frame"] != 161:
+            s_now, res_now = _pulse("UP", parry_hold_s, 0.0)
+            if res_now is not None:
+              return s_now, res_now
+            s_now, res_now = _parry_active_strike(s_now)
+            if res_now is not None:
+              return s_now, res_now
           s_now, res_now = _pulse("LEFTSHIFT", 0.10, 0.0)
           if res_now is not None:
             return s_now, res_now
@@ -3516,6 +3753,23 @@ class HeadlessPiBridge:
             res = _poll_check(snap)
             if res is not None:
               return res
+          kn_d = snap["kid"]
+          gn_d = snap["guard_full"]
+          gd_d = "L" if gn_d["x"] < kn_d["x"] else "R"
+          fh_d, afe_d, pb_d = _hazard_info(snap, kn_d, gd_d)
+          x_tile_d = (kn_d["x"] - 58) % 14
+          if (
+              pb_d
+              and not (fh_d and afe_d)
+              and abs(gn_d["x"] - kn_d["x"]) > 16
+              and ((gd_d == "L" and x_tile_d >= 7) or (gd_d == "R" and x_tile_d <= 7))
+          ):
+            step_hold = 0.09 if abs(gn_d["x"] - kn_d["x"]) <= 24 else 0.14
+            snap, res = _pulse("RIGHT" if gd_d == "R" else "LEFT", step_hold, 0.08)
+            if res is not None:
+              return res
+            if snap["kid"]["sword"] == 2:
+              continue
           snap, res = _pulse("LEFTSHIFT", 0.12, 0.10)
           if res is not None:
             return res
@@ -3557,7 +3811,7 @@ class HeadlessPiBridge:
           stale_cycles += 1
 
         can_step_fwd = (not (front_haz and at_front_edge)) and k["dir"] == guard_dir
-        if dx >= 14 and can_step_fwd:
+        if dx >= (18 if pit_behind else 14) and can_step_fwd:
           for _ in range(_sec_to_ticks(0.35)):
             if snap["kid"]["frame"] not in (151, 152, 153, 154, 155, 156, 157):
               break
@@ -3568,7 +3822,7 @@ class HeadlessPiBridge:
           if res is not None:
             return res
           if snap["guard_full"]["frame"] not in (151, 152, 153, 162, 168):
-            snap, res = _pulse(fwd_key, 0.14, 0.08)
+            snap, res = _pulse(fwd_key, 0.09 if dx <= 24 else 0.14, 0.08)
             if res is not None:
               return res
           continue
@@ -3641,7 +3895,7 @@ class HeadlessPiBridge:
     start_room = k["room"]
     start_row = k["row"]
     tid, bg = self._tile_at(snap["raw"], start_room, start_row, target_col)
-    if tid != 10 or (bg >> 3) not in (1, 2):
+    if tid != 10 or (bg >> 3) not in (1, 2, 3):
       return "skipped", "not_beneficial"
 
     align_col = target_col
@@ -3676,12 +3930,13 @@ class HeadlessPiBridge:
       tid_now, bg_now = self._tile_at(
           snap_d["raw"], start_room, start_row, target_col
       )
-      if tid_now != 10 or (bg_now >> 3) not in (1, 2):
+      if tid_now != 10 or (bg_now >> 3) not in (1, 2, 3):
         return "already"
       if face_dir is not None and snap_d["kid"]["col"] != target_col:
         self._turn_to(face_dir)
         self._wait_true_idle(0.40)
       hp0, hpm0 = snap_d["hitp_curr"], snap_d["hitp_max"]
+      ff0 = int(snap_d.get("is_feather_fall", 0) or 0)
       self._set_key("LEFTSHIFT", True)
       self._step_ticks(_sec_to_ticks(0.15))
       self._set_key("LEFTSHIFT", False)
@@ -3696,6 +3951,7 @@ class HeadlessPiBridge:
             or (bn >> 3) == 0
             or s_now["hitp_curr"] > hp0
             or s_now["hitp_max"] > hpm0
+            or int(s_now.get("is_feather_fall", 0) or 0) > ff0
         ):
           self._wait_true_idle(2.2)
           return "drunk"

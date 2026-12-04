@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+from unittest import mock
 import urllib.request
 
 from absl.testing import absltest
@@ -472,6 +473,97 @@ class LocalLiveStreamTest(absltest.TestCase):
     kl_after = float(np.sum(pi1 * (log_pi1 - ref_log_pi)))
     self.assertGreater(metrics["ref_kl"], 0.0)
     self.assertLess(kl_after, kl_before)
+
+  def test_zero_viewers_skips_rendering_and_resumes_on_viewer_or_snapshot(
+      self,
+  ) -> None:
+    from headless import local_live_stream as lls
+
+    orig_render = lls.render_broadcast_frame
+    orig_encode = lls.encode_rgb_to_jpeg
+    render_calls = 0
+    encode_calls = 0
+
+    def _counting_render(*args: Any, **kwargs: Any) -> Image.Image:
+      nonlocal render_calls
+      render_calls += 1
+      return orig_render(*args, **kwargs)
+
+    def _counting_encode(*args: Any, **kwargs: Any) -> bytes:
+      nonlocal encode_calls
+      encode_calls += 1
+      return orig_encode(*args, **kwargs)
+
+    with (
+        mock.patch.object(lls, "render_broadcast_frame", side_effect=_counting_render),
+        mock.patch.object(lls, "encode_rgb_to_jpeg", side_effect=_counting_encode),
+        tempfile.TemporaryDirectory() as tmpdir,
+    ):
+      ckpt = Path(tmpdir) / "ckpt.json"
+      hist = Path(tmpdir) / "history.jsonl"
+      server, broker, runner = create_local_stream_app(
+          host="127.0.0.1",
+          port=0,
+          model_path="models/pop_ppo_l1234.json",
+          levels=(1,),
+          fps=30.0,
+          max_steps=40,
+          online_rl=False,
+          rl_checkpoint_path=ckpt,
+          history_out=hist,
+      )
+      # Initial frame #1 was rendered at construction.
+      self.assertEqual(render_calls, 1)
+      self.assertEqual(encode_calls, 1)
+      self.assertEqual(broker.active_viewers, 0)
+
+      thread = threading.Thread(target=server.serve_forever, daemon=True)
+      thread.start()
+      runner.start()
+      base_url = f"http://127.0.0.1:{server.server_port}"
+      try:
+        # 1. With active_viewers == 0, ticks run without PIL compositing or JPEG encode.
+        render_calls = 0
+        encode_calls = 0
+        threading.Event().wait(0.35)
+        self.assertEqual(render_calls, 0)
+        self.assertEqual(encode_calls, 0)
+
+        # 2. On-demand /broadcast.jpg snapshot renders exactly once and stays idle after.
+        with urllib.request.urlopen(
+            f"{base_url}/broadcast.jpg", timeout=3.0
+        ) as resp:
+          self.assertEqual(resp.status, 200)
+          with Image.open(io.BytesIO(resp.read())) as img:
+            self.assertEqual(img.size, (1280, 720))
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(encode_calls, 1)
+
+        threading.Event().wait(0.25)
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(encode_calls, 1)
+
+        # 3. Connecting a viewer (/broadcast.mjpg) immediately resumes rendering.
+        with urllib.request.urlopen(
+            f"{base_url}/broadcast.mjpg", timeout=3.0
+        ) as mjpg_resp:
+          deadline = time.monotonic() + 3.0
+          while time.monotonic() < deadline and render_calls < 3:
+            line = mjpg_resp.readline()
+            if not line:
+              break
+        self.assertGreaterEqual(render_calls, 3)
+        self.assertGreaterEqual(encode_calls, 3)
+
+        # Wait briefly for handler cleanup and verify viewer count returns to 0.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and broker.active_viewers > 0:
+          threading.Event().wait(0.02)
+        self.assertEqual(broker.active_viewers, 0)
+      finally:
+        runner.stop()
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":
