@@ -41,6 +41,8 @@ from headless.headless_env import HeadlessSDLPoPEnv
 from headless.ppo_policy import ActorCriticPolicy
 from headless.ppo_policy import NumpyPolicyArrays
 from headless.ppo_policy import episode_ppo_loss_and_grads
+from headless.ppo_policy import load_policy
+from headless.ppo_policy import policy_from_dict
 from headless.ppo_rollout import AdamWOptimizer
 from headless.ppo_rollout import RolloutRecorder
 from headless.ppo_rollout import TrainingBridgeProxy as _TrainingBridgeProxy
@@ -279,15 +281,15 @@ def compute_stream_temperature(generation: int) -> float:
 def load_or_init_stream_checkpoint(
     base_model_path: str | Path,
     checkpoint_path: str | Path,
-) -> tuple[ActorCriticPolicy, int]:
+) -> tuple[Any, int]:
   """Loads policy and generation from ``checkpoint_path`` or initializes it."""
   ckpt = Path(checkpoint_path)
   if ckpt.is_file():
     data = json.loads(ckpt.read_text(encoding="utf-8"))
     if isinstance(data, Mapping):
       gen = max(1, int(data.get("generation", 1) or 1))
-      return ActorCriticPolicy(data), gen
-  policy = ActorCriticPolicy.from_file(base_model_path)
+      return policy_from_dict(data), gen
+  policy = load_policy(base_model_path)
   save_stream_checkpoint(ckpt, policy, generation=1)
   return policy, 1
 
@@ -1375,21 +1377,33 @@ class LocalPPOSimRunner:
 
     self._stop_event = threading.Event()
     self._env = HeadlessSDLPoPEnv(render_enabled=True)
-    self._ref_arrays = NumpyPolicyArrays.from_policy(
-        ActorCriticPolicy.from_file(model_path)
-    )
-    if self._online_rl:
+    base_policy = load_policy(model_path)
+    if self._online_rl and isinstance(base_policy, ActorCriticPolicy):
       self._policy, self._generation = load_or_init_stream_checkpoint(
           model_path, self._rl_checkpoint_path
       )
     else:
-      self._policy = ActorCriticPolicy.from_file(model_path)
+      self._policy = base_policy
       self._generation = 1
+      if not isinstance(self._policy, ActorCriticPolicy):
+        self._online_rl = False
 
-    self._arrays = NumpyPolicyArrays.from_policy(self._policy)
-    self._optimizer = AdamWOptimizer(
-        self._arrays, lr=_RL_LR, weight_decay=_RL_WEIGHT_DECAY
-    )
+    if isinstance(base_policy, ActorCriticPolicy) and isinstance(
+        self._policy, ActorCriticPolicy
+    ):
+      self._ref_arrays: NumpyPolicyArrays | None = NumpyPolicyArrays.from_policy(
+          base_policy
+      )
+      self._arrays: NumpyPolicyArrays | None = NumpyPolicyArrays.from_policy(
+          self._policy
+      )
+      self._optimizer: AdamWOptimizer | None = AdamWOptimizer(
+          self._arrays, lr=_RL_LR, weight_decay=_RL_WEIGHT_DECAY
+      )
+    else:
+      self._ref_arrays = None
+      self._arrays = None
+      self._optimizer = None
     self._bridge = HeadlessPiBridge(
         env=self._env,
         start_level=self._levels[0],
@@ -1611,22 +1625,24 @@ class LocalPPOSimRunner:
         self._broker.reset_level_telemetry()
         self._bridge.reset(lvl)
 
-        recorder = RolloutRecorder(
-            arrays=self._arrays,
-            feature_dim=self._policy.feature_dim,
-            mem_dim=self._policy.mem_dim,
-            rng=self._rng,
-            bridge=self._bridge,
-            current_level=lvl,
-            capture_archive=False,
-        )
-        recorder.reset_memory(None)
+        if self._online_rl and self._arrays is not None:
+          recorder: RolloutRecorder | None = RolloutRecorder(
+              arrays=self._arrays,
+              feature_dim=self._policy.feature_dim,
+              mem_dim=self._policy.mem_dim,
+              rng=self._rng,
+              bridge=self._bridge,
+              current_level=lvl,
+              capture_archive=False,
+          )
+          recorder.reset_memory(None)
+        else:
+          recorder = None
+          self._policy.reset_memory()
         policy_proxy = TelemetryPolicyProxy(
-            recorder if self._online_rl else self._policy,
+            recorder if (self._online_rl and recorder is not None) else self._policy,
             self._broker,
         )
-        if not self._online_rl:
-          self._policy.reset_memory()
         bridge_proxy = _StreamBridgeProxy(
             self._bridge,
             recorder,

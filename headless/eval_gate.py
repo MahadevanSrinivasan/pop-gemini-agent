@@ -17,6 +17,7 @@ from absl import logging
 from headless.headless_bridge import HeadlessPiBridge
 from headless.headless_env import HeadlessSDLPoPEnv
 from headless.ppo_policy import ActorCriticPolicy
+from headless.ppo_policy import load_policy
 from pop_agent import simple_agent
 
 
@@ -198,7 +199,7 @@ def main(argv: Sequence[str]) -> None:
     raise app.UsageError(f"Unexpected arguments: {argv[1:]}")
   f = flags.FLAGS
   levels = [int(x.strip()) for x in f.levels.split(",") if x.strip()]
-  policy = ActorCriticPolicy.from_file(f.model_path)
+  policy = load_policy(f.model_path)
   result = evaluate_policy_gate(
       policy,
       levels,

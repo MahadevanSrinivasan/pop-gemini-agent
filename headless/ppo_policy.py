@@ -150,11 +150,15 @@ class ActorCriticPolicy:
     return cls(weights)
 
   @classmethod
-  def from_file(cls, path: str | Path) -> "ActorCriticPolicy":
+  def from_file(cls, path: str | Path) -> Any:
     """Loads compact JSON weights from ``path``."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, Mapping):
       raise ValueError(f"Invalid weights JSON in {path}")
+    if str(data.get("arch", "")).strip().lower() == "causal_transformer_v1":
+      from headless.transformer_policy import CausalTransformerPolicy
+
+      return CausalTransformerPolicy.from_dict(data)
     return cls(data)
 
   @property
@@ -679,3 +683,21 @@ def episode_ppo_loss_and_grads(
       "total_loss": pg_sum + vf_sum - ent_coef * ent_sum + (kl_beta * ref_kl_sum if use_ref_kl else 0.0),
   }
   return metrics, grads
+
+
+def policy_from_dict(data: Mapping[str, Any]) -> Any:
+  """Instantiates either ``ActorCriticPolicy`` or ``CausalTransformerPolicy``."""
+  arch = str(data.get("arch", "")).strip().lower()
+  if arch == "causal_transformer_v1":
+    from headless.transformer_policy import CausalTransformerPolicy
+
+    return CausalTransformerPolicy.from_dict(data)
+  return ActorCriticPolicy(data)
+
+
+def load_policy(path: str | Path) -> Any:
+  """Loads a GRU or Causal Transformer policy JSON file from ``path``."""
+  data = json.loads(Path(path).read_text(encoding="utf-8"))
+  if not isinstance(data, Mapping):
+    raise ValueError(f"Invalid weights JSON in {path}")
+  return policy_from_dict(data)

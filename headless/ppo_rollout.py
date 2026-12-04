@@ -256,7 +256,7 @@ class TrainingBridgeProxy:
   """Forwards calls to ``HeadlessPiBridge`` and notifies recorder on restart."""
 
   def __init__(
-      self, bridge: HeadlessPiBridge, recorder: RolloutRecorder
+      self, bridge: HeadlessPiBridge, recorder: RolloutRecorder | None
   ) -> None:
     self._bridge = bridge
     self._recorder = recorder
@@ -266,14 +266,14 @@ class TrainingBridgeProxy:
 
   def send_macro(self, macro: str) -> dict[str, Any]:
     res = self._bridge.send_macro(macro)
-    if macro == "restart_level":
+    if macro == "restart_level" and self._recorder is not None:
       self._recorder.mark_restart()
     return res
 
   def send_skill(self, skill: str, **kwargs: Any) -> dict[str, Any]:
     res = self._bridge.send_skill(skill, **kwargs)
     st = res.get("state") if isinstance(res, Mapping) else None
-    if isinstance(st, Mapping):
+    if isinstance(st, Mapping) and self._recorder is not None:
       self._recorder.maybe_archive_from_state(st)
     return res
 

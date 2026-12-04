@@ -1038,11 +1038,13 @@ def _cur_has_pit_ahead(st: Mapping[str, Any], row: int, col: int, direction: str
 
 
 def _load_student_policy(path: str | Path) -> Any:
-  """Loads either ``LocalStudentPolicy`` or PPO ``ActorCriticPolicy`` from JSON."""
+  """Loads ``LocalStudentPolicy``, PPO ``ActorCriticPolicy``, or ``CausalTransformerPolicy`` from JSON."""
   data = json.loads(Path(path).read_text(encoding="utf-8"))
-  if isinstance(data, Mapping) and str(data.get("arch", "")).lower() == "ppo_actor_critic_gru":
-    from headless.ppo_policy import ActorCriticPolicy
-    return ActorCriticPolicy(data)
+  if isinstance(data, Mapping):
+    arch = str(data.get("arch", "")).strip().lower()
+    if arch in ("ppo_actor_critic_gru", "causal_transformer_v1"):
+      from headless.ppo_policy import policy_from_dict
+      return policy_from_dict(data)
   return LocalStudentPolicy(data)
 
 

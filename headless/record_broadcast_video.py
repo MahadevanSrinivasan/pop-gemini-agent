@@ -29,6 +29,7 @@ from headless.headless_bridge import HeadlessPiBridge
 from headless.headless_env import HeadlessSDLPoPEnv
 from headless.local_live_stream import render_broadcast_frame  # Defines model_path, fps, max_steps flags.
 from headless.ppo_policy import ActorCriticPolicy
+from headless.ppo_policy import load_policy
 from pop_agent import recorder as pop_recorder
 from pop_agent import simple_agent
 
@@ -499,7 +500,7 @@ def record_level_broadcast(
   Raises:
     RuntimeError: If the episode fails to clear ``level`` during recording.
   """
-  policy = ActorCriticPolicy.from_file(model_path)
+  policy = load_policy(model_path)
   env = HeadlessSDLPoPEnv(render_enabled=True)
   chosen_seed, pre_run_snap = _find_clean_seed(
       env,
