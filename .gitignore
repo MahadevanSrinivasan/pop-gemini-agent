@@ -17,3 +17,9 @@ build/
 *.SAV
 scratch/
 *_memory.json
+data/
+models/
+headless/SDLPoP/
+headless/build/
+*.so
+*.o

@@ -1,0 +1,4 @@
+SDLPoP/
+build/
+*.o
+*.so
