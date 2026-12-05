@@ -889,15 +889,15 @@ class SimpleAgentTest(parameterized.TestCase):
     self.assertEqual(available_goals(st_big), {"DRINK_POTION": "Drink potion r=1 c=2"})
     self.assertEqual(next_step(st_big, "DRINK_POTION"), ("drink_potion", {"col": 2}))
 
-    # 2. '+' (small red heal potion) always prioritizes DRINK_POTION when reachable, even 2+ tiles away or at full HP.
+    # 2. '+' (small red heal potion) is offered only when injured (hitp_curr < hitp_max); skipped at full HP.
     st_hurt = _state(room=6, col=5, row=2, hitp_curr=2, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
     self.assertEqual(available_goals(st_hurt), {"DRINK_POTION": "Drink potion r=2 c=7"})
     self.assertEqual(next_step(st_hurt, "DRINK_POTION"), ("drink_potion", {"col": 7}))
     st_hurt_adj = _state(room=6, col=6, row=2, hitp_curr=2, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
     self.assertEqual(available_goals(st_hurt_adj), {"DRINK_POTION": "Drink potion r=2 c=7"})
     st_full = _state(room=6, col=4, row=2, hitp_curr=4, hitp_max=4, grid=["WWWWWWWWWW", "..........", ".......+.W"], links={"left": 1})
-    self.assertEqual(available_goals(st_full), {"DRINK_POTION": "Drink potion r=2 c=7"})
-    self.assertEqual(next_step(st_full, "DRINK_POTION"), ("drink_potion", {"col": 7}))
+    self.assertEqual(available_goals(st_full), {"GO_LEFT": "Exit left to rm1"})
+    self.assertNotIn("DRINK_POTION", available_goals(st_full))
 
     # 3. '-' (blue poison potion) and '~' are never offered as DRINK_POTION and remain walkable.
     st_poison = _state(room=13, col=8, row=1, hitp_curr=2, hitp_max=4, grid=[".P___tWWWW", "WW..-OP..P", "WWWWWWWWWW"], links={"left": 15, "right": 7})
@@ -2093,6 +2093,8 @@ class SimpleAgentTest(parameterized.TestCase):
         row=2,
         level=5,
         have_sword=1,
+        hitp_curr=2,
+        hitp_max=3,
         grid=["..........", "WWWWWWWWWW", ".+........"],
         links={"right": 9},
     )
@@ -2567,6 +2569,74 @@ class SimpleAgentTest(parameterized.TestCase):
       )
     self.assertTrue(summary2["cleared"])
     self.assertEqual(seen2[-1], ("GO_LEFT", "blind_sprint"))
+
+  def test_smart_potion_gating_and_2room_noprogress_loop_breaker(self) -> None:
+    # 1. Smart potion gating: '+' skipped at full HP, offered when injured; 'H' and 'F' offered appropriately.
+    s_full_plus = _state(room=3, col=4, row=1, hitp_curr=3, hitp_max=3, grid=["WWWWWWWWWW", ".....+....", "WWWWWWWWWW"], links={"left": 2, "right": 4})
+    self.assertNotIn("DRINK_POTION", available_goals(s_full_plus))
+    s_hurt_plus = dict(s_full_plus, hitp_curr=2)
+    self.assertEqual(available_goals(s_hurt_plus), {"DRINK_POTION": "Drink potion r=1 c=5"})
+    s_full_h = _state(room=3, col=4, row=1, hitp_curr=3, hitp_max=3, grid=["WWWWWWWWWW", ".....H....", "WWWWWWWWWW"], links={"left": 2, "right": 4})
+    self.assertEqual(available_goals(s_full_h), {"DRINK_POTION": "Drink potion r=1 c=5"})
+    s_full_f = _state(room=3, col=4, row=1, hitp_curr=3, hitp_max=3, is_feather_fall=0, grid=["WWWWWWWWWW", ".....F....", "WWWWWWWWWW"], links={"left": 2, "right": 4})
+    self.assertEqual(available_goals(s_full_f), {"DRINK_POTION": "Drink potion r=1 c=5"})
+    self.assertNotIn("DRINK_POTION", available_goals(dict(s_full_f, is_feather_fall=10)))
+
+    # 2. 2-room no-progress loop-breaker: rm10 -> rm11 -> rm10 (with no button/gate/sword/guard change)
+    #    masks GO_RIGHT (back to rm11) when len(goals) >= 2, forcing GO_LEFT to exit rm12.
+    s10 = _state(room=10, col=5, row=1, level=3, have_sword=1, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 12, "right": 11})
+    s11 = _state(room=11, col=2, row=1, level=3, have_sword=1, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 10, "right": 0})
+    s12_win = _state(room=12, col=8, row=1, level=4, have_sword=1)
+    br = mock.MagicMock()
+    br.get_state.side_effect = [s10, s11, s11, s10, s10, s12_win, s12_win]
+    br.send_skill.return_value = {"status": "ok", "reason": "moved", "room_changed": True}
+    seen_cands: list[list[str]] = []
+    stu = mock.MagicMock()
+
+    def _stu_decide(st: Any, fog: Any, goals: dict[str, str], **kw: Any) -> Any:
+      seen_cands.append(sorted(goals))
+      g = "GO_RIGHT" if "GO_RIGHT" in goals else next(iter(goals))
+      return mock.MagicMock(goal=g, confidence=0.9, latency_ms=1.0, margin=0.9, probs={k: 0.5 for k in goals})
+
+    stu.decide.side_effect = _stu_decide
+    traj: list[dict[str, Any]] = []
+    from headless.ppo_rollout import ppo_reward
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      summary = run_episode(
+          br, client=None, max_turns=6, use_quicksave=False,
+          student_policy=stu, student_margin=0.0, student_temperature=0.0,
+          rl_trajectory_out=traj, reward_fn=ppo_reward,
+      )
+    self.assertTrue(summary["cleared"])
+    self.assertEqual(summary["motor_steps"], 3)
+    # After 10 -> 11 -> 10, GO_RIGHT (back to rm11) is masked, leaving only GO_LEFT (no decide call needed).
+    self.assertEqual(seen_cands, [["GO_LEFT", "GO_RIGHT"]])
+    # Second decision (rm11 -> rm10) is a zero-progress immediate revisit + cycle, earning -0.08 - 1.5 - 0.05 = -1.63.
+    self.assertEqual(len(traj), 3)
+    self.assertAlmostEqual(traj[1]["reward"], -1.63)
+    self.assertTrue(traj[2]["cleared"])
+
+    # 3. Injured-heal reward inside run_episode: drinking '+' while injured (hp 2/3 -> 3/3) yields injured_healed=True.
+    s_pot_inj = _state(room=3, col=5, row=1, level=3, hitp_curr=2, hitp_max=3, grid=["WWWWWWWWWW", ".....+....", "WWWWWWWWWW"], links={"left": 2, "right": 4})
+    s_pot_healed = _state(room=3, col=5, row=1, level=3, hitp_curr=3, hitp_max=3, grid=["WWWWWWWWWW", "..........", "WWWWWWWWWW"], links={"left": 2, "right": 4})
+    br_pot = mock.MagicMock()
+    br_pot.get_state.side_effect = [s_pot_inj, s_pot_healed, s_pot_healed]
+    br_pot.send_skill.return_value = {"status": "ok:drunk", "reason": "drunk", "room_changed": False}
+    seen_pot_kwargs: list[dict[str, Any]] = []
+
+    def _cap_reward(**kw: Any) -> float:
+      seen_pot_kwargs.append(dict(kw))
+      return float(ppo_reward(**kw))
+
+    with mock.patch("pop_agent.simple_agent.time.sleep"):
+      run_episode(
+          br_pot, client=None, max_turns=1, use_quicksave=False,
+          student_policy=stu, student_margin=0.0, student_temperature=0.0,
+          rl_trajectory_out=[], reward_fn=_cap_reward,
+      )
+    self.assertEqual(len(seen_pot_kwargs), 1)
+    self.assertTrue(seen_pot_kwargs[0]["potion_drunk"])
+    self.assertTrue(seen_pot_kwargs[0]["injured_healed"])
 
 
 if __name__ == "__main__":

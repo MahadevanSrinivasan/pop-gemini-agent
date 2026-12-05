@@ -321,8 +321,19 @@ class HeadlessSDLPoPEnv:
     ]
     self._lib.pop_create_surface_rgba32.restype = ctypes.c_void_p
 
+    if hasattr(self._lib, "pop_has_native_sdl_image"):
+      self._lib.pop_has_native_sdl_image.argtypes = []
+      self._lib.pop_has_native_sdl_image.restype = ctypes.c_int
+
+    if hasattr(self._lib, "pop_shutdown"):
+      self._lib.pop_shutdown.argtypes = []
+      self._lib.pop_shutdown.restype = None
+
   def _register_png_decoder(self) -> None:
-    """Registers a process-lifetime Pillow-backed PNG decoder callback."""
+    """Registers a Pillow PNG decoder callback unless native SDL2_image is linked."""
+    has_native = getattr(self._lib, "pop_has_native_sdl_image", None)
+    if has_native is not None and int(has_native()) != 0:
+      return
     cb = _get_or_create_png_decoder(self._lib)
     self._lib.pop_set_png_decoder(cb)
 

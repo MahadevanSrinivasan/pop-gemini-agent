@@ -13,7 +13,7 @@ extern void load_font(void);
 
 static bool g_headless_initialized = false;
 static bool g_sprites_rendered = false;
-static char g_arg0[POP_MAX_PATH];
+static char g_arg0[POP_MAX_PATH + 16];
 static char g_arg1[] = "mute";
 static char* g_headless_argv[3] = { g_arg0, g_arg1, NULL };
 
@@ -149,12 +149,16 @@ typedef struct HeadlessSnapshot {
 	word super_jump_room;
 	word super_jump_col;
 	word super_jump_row;
-	byte torch_colors[24][30];
+	byte torch_colors[24 + 1][30];
 	dword curr_tick;
 	word need_redraw_because_flipped;
 	short start_level;
 	byte key_states[SDL_NUM_SCANCODES];
 } HeadlessSnapshot;
+
+typedef char check_torch_colors_size[
+	(sizeof(((HeadlessSnapshot*)0)->torch_colors) == sizeof(torch_colors)) ? 1 : -1
+];
 
 static void enforce_authentic_1989_defaults(void) {
 	custom_saved = custom_defaults;
@@ -234,6 +238,9 @@ int pop_init(const char* data_dir) {
 	is_validate_mode = 0;
 
 	parse_grmode();
+#ifdef HAVE_SDL2_IMAGE
+	IMG_Init(IMG_INIT_PNG);
+#endif
 	current_target_surface = rect_sthg(onscreen_surface_, &screen_rect);
 	set_hc_pal();
 	init_copyprot_dialog();
@@ -628,6 +635,7 @@ int pop_load_snapshot(const void* buf, int buf_size) {
 	}
 	const HeadlessSnapshot* s = (const HeadlessSnapshot*)buf;
 	word prev_level = current_level;
+	free_peels();
 
 	level = s->level;
 	checkpoint = s->checkpoint;
@@ -639,8 +647,12 @@ int pop_load_snapshot(const void* buf, int buf_size) {
 	different_room = s->different_room;
 	exit_room_timer = s->exit_room_timer;
 	mobs_count = s->mobs_count;
+	if (mobs_count < 0) mobs_count = 0;
+	if (mobs_count > 14) mobs_count = 14;
 	memcpy(mobs, s->mobs, sizeof(mobs));
 	trobs_count = s->trobs_count;
+	if (trobs_count < 0) trobs_count = 0;
+	if (trobs_count > TROBS_MAX) trobs_count = TROBS_MAX;
 	memcpy(trobs, s->trobs, sizeof(trobs));
 	leveldoor_open = s->leveldoor_open;
 	Kid = s->Kid;
@@ -746,17 +758,29 @@ void pop_set_render_enabled(int enabled) {
 	}
 	if (g_render_enabled && g_headless_initialized) {
 		if (!g_sprites_rendered) {
-			load_font();
-			dathandle = open_dat("PRINCE.DAT", 'G');
-			if (dathandle != NULL) {
-				chtab_addrs[id_chtab_0_sword] = load_sprites_from_file(700, 1 << 2, 1);
-				chtab_addrs[id_chtab_1_flameswordpotion] = load_sprites_from_file(150, 1 << 3, 1);
-				close_dat(dathandle);
-				dathandle = NULL;
+			if (hc_font.chtab == NULL) {
+				load_font();
+			}
+			if (chtab_addrs[id_chtab_0_sword] == NULL || chtab_addrs[id_chtab_1_flameswordpotion] == NULL) {
+				dathandle = open_dat("PRINCE.DAT", 'G');
+				if (dathandle != NULL) {
+					if (chtab_addrs[id_chtab_0_sword] == NULL) {
+						chtab_addrs[id_chtab_0_sword] = load_sprites_from_file(700, 1 << 2, 1);
+					}
+					if (chtab_addrs[id_chtab_1_flameswordpotion] == NULL) {
+						chtab_addrs[id_chtab_1_flameswordpotion] = load_sprites_from_file(150, 1 << 3, 1);
+					}
+					close_dat(dathandle);
+					dathandle = NULL;
+				}
 			}
 			load_kid_sprite();
 			if (current_level >= 1 && current_level <= 14) {
-				load_lev_spr(current_level);
+				if (chtab_addrs[id_chtab_6_environment] == NULL) {
+					load_lev_spr(current_level);
+				} else if (custom->tbl_level_type[current_level]) {
+					gen_palace_wall_colors();
+				}
 			}
 			g_sprites_rendered = true;
 		}
@@ -764,6 +788,40 @@ void pop_set_render_enabled(int enabled) {
 			need_full_redraw = 1;
 		}
 	}
+}
+
+void pop_shutdown(void) {
+	if (!g_headless_initialized) {
+		return;
+	}
+	free_all_chtabs_from(0);
+	if (hc_font.chtab != NULL) {
+		free_chtab(hc_font.chtab);
+		hc_font.chtab = NULL;
+	}
+	if (offscreen_surface != NULL) {
+		free_surface(offscreen_surface);
+		offscreen_surface = NULL;
+	}
+	if (onscreen_surface_ != NULL) {
+		free_surface(onscreen_surface_);
+		onscreen_surface_ = NULL;
+	}
+	if (guard_palettes != NULL) {
+		free(guard_palettes);
+		guard_palettes = NULL;
+	}
+	if (level_var_palettes != NULL) {
+		free(level_var_palettes);
+		level_var_palettes = NULL;
+	}
+	current_level = (word)-1;
+	g_sprites_rendered = false;
+	g_headless_initialized = false;
+#ifdef HAVE_SDL2_IMAGE
+	IMG_Quit();
+#endif
+	SDL_Quit();
 }
 
 int pop_get_framebuffer(uint8_t* out_rgb, int max_bytes, int* out_w, int* out_h) {

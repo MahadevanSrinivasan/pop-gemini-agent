@@ -25,9 +25,11 @@ def ppo_reward(
     button_pressed: bool = False,
     sword_picked_up: bool = False,
     potion_drunk: bool = False,
+    injured_healed: bool = False,
     guard_defeated: bool = False,
     cleared: bool = False,
     cycle_revisit: bool = False,
+    immediate_revisit: bool = False,
     failed_or_stalled: bool = False,
     died: bool = False,
     dead_end_revisit: bool = False,
@@ -43,12 +45,16 @@ def ppo_reward(
     r += 2.5
   if potion_drunk:
     r += 2.5
+  if injured_healed:
+    r += 0.5
   if guard_defeated:
     r += 3.0
   if cleared:
     r += 25.0
   if cycle_revisit or failed_or_stalled:
     r -= 1.5
+  if immediate_revisit:
+    r -= 0.05
   if dead_end_revisit:
     r -= 1.0
   if died:

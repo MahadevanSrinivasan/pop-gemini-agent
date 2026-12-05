@@ -65,8 +65,58 @@ class LocalLiveStreamTest(absltest.TestCase):
     )
     self.assertAlmostEqual(compute_stream_temperature(50), 0.05)
 
+  def test_frozen_showcase_uses_0_2_temperature(self) -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ckpt = Path(tmpdir) / "ckpt.json"
+      hist = Path(tmpdir) / "history.jsonl"
+      observed_temps: list[float] = []
+      done = threading.Event()
+
+      def _fake_run_ep(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args
+        observed_temps.append(float(kwargs["student_temperature"]))
+        done.set()
+        return {
+            "cleared": True,
+            "motor_steps": 10,
+            "deaths": 0,
+            "guards_defeated": 0,
+            "visited_rooms": [1],
+        }
+
+      server, _, runner = create_local_stream_app(
+          host="127.0.0.1",
+          port=0,
+          model_path="models/pop_ppo_l1234.json",
+          levels=(1,),
+          fps=120.0,
+          max_steps=10,
+          online_rl=False,
+          rl_checkpoint_path=ckpt,
+          history_out=hist,
+      )
+      try:
+        with mock.patch(
+            "headless.local_live_stream.simple_agent.run_episode",
+            side_effect=_fake_run_ep,
+        ):
+          runner.start()
+          self.assertTrue(done.wait(timeout=5.0))
+      finally:
+        runner.stop()
+        server.server_close()
+      self.assertGreaterEqual(len(observed_temps), 1)
+      self.assertAlmostEqual(observed_temps[0], 0.2)
+
   def test_dead_end_revisit_penalty_and_exit_curiosity_gating(self) -> None:
     self.assertAlmostEqual(ppo_reward(dead_end_revisit=True), -1.08)
+    self.assertAlmostEqual(
+        ppo_reward(potion_drunk=True, injured_healed=True), 2.92
+    )
+    self.assertAlmostEqual(
+        ppo_reward(potion_drunk=True, injured_healed=False), 2.42
+    )
+    self.assertAlmostEqual(ppo_reward(immediate_revisit=True), -0.13)
     self.assertAlmostEqual(
         ppo_reward(new_room=True, open_exit_known_with_sword=False), 1.42
     )

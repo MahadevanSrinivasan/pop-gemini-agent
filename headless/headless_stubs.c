@@ -16,6 +16,14 @@ typedef SDL_Surface* (*PopPngDecodeFn)(const uint8_t* data, int size);
 int g_render_enabled = 0;
 static PopPngDecodeFn g_png_decoder = NULL;
 
+int pop_has_native_sdl_image(void) {
+#ifdef HAVE_SDL2_IMAGE
+	return 1;
+#else
+	return 0;
+#endif
+}
+
 void pop_set_png_decoder(PopPngDecodeFn fn) {
 	g_png_decoder = fn;
 }
@@ -28,11 +36,17 @@ SDL_Surface* pop_create_surface_indexed8(
 	const uint8_t* palette_rgba,
 	int ncolors
 ) {
-	SDL_Surface* s = SDL_CreateRGBSurface(0, w, h, 8, 0, 0, 0, 0);
-	if (s == NULL) {
+	if (w <= 0 || h <= 0 || pixels == NULL || src_pitch < w) {
 		return NULL;
 	}
-	if (palette_rgba != NULL && ncolors > 0 && s->format->palette != NULL) {
+	SDL_Surface* s = SDL_CreateRGBSurface(0, w, h, 8, 0, 0, 0, 0);
+	if (s == NULL || s->pixels == NULL || s->pitch < w) {
+		if (s != NULL) {
+			SDL_FreeSurface(s);
+		}
+		return NULL;
+	}
+	if (palette_rgba != NULL && ncolors > 0 && s->format != NULL && s->format->palette != NULL) {
 		SDL_Color cols[256];
 		int cnt = ncolors > 256 ? 256 : ncolors;
 		for (int i = 0; i < cnt; ++i) {
@@ -44,7 +58,7 @@ SDL_Surface* pop_create_surface_indexed8(
 		SDL_SetPaletteColors(s->format->palette, cols, 0, cnt);
 	}
 	for (int y = 0; y < h; ++y) {
-		memcpy((uint8_t*)s->pixels + y * s->pitch, pixels + y * src_pitch, (size_t)w);
+		memcpy((uint8_t*)s->pixels + y * s->pitch, pixels + (size_t)y * (size_t)src_pitch, (size_t)w);
 	}
 	return s;
 }
@@ -55,22 +69,29 @@ SDL_Surface* pop_create_surface_rgba32(
 	const uint8_t* rgba_pixels,
 	int src_pitch
 ) {
+	if (w <= 0 || h <= 0 || rgba_pixels == NULL || src_pitch < w * 4) {
+		return NULL;
+	}
 	SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(
 		0, w, h, 32, SDL_PIXELFORMAT_RGBA32
 	);
-	if (s == NULL) {
+	if (s == NULL || s->pixels == NULL || s->pitch < w * 4) {
+		if (s != NULL) {
+			SDL_FreeSurface(s);
+		}
 		return NULL;
 	}
 	for (int y = 0; y < h; ++y) {
 		memcpy(
 			(uint8_t*)s->pixels + y * s->pitch,
-			rgba_pixels + y * src_pitch,
+			rgba_pixels + (size_t)y * (size_t)src_pitch,
 			(size_t)w * 4
 		);
 	}
 	return s;
 }
 
+#ifndef HAVE_SDL2_IMAGE
 static SDL_Surface* decode_rw_with_callback(SDL_RWops* src) {
 	if (src == NULL || g_png_decoder == NULL) {
 		return NULL;
@@ -136,6 +157,7 @@ int IMG_SavePNG(SDL_Surface* surface, const char* file) {
 	(void)file;
 	return 0;
 }
+#endif
 
 void __wrap_SDL_Delay(Uint32 ms) {
 	(void)ms;

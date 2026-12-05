@@ -707,6 +707,37 @@ class HeadlessPiBridgeTest(absltest.TestCase):
     self.assertNotIn(117, seen_adj_x[:-1])
     self.assertIn(131, seen_adj_x)
 
+    # _cross_chomper_tile stops at clear_c1 when a live guard is ahead on the same row
+    # (e.g., Level 4 rm=22 chomper c=4 -> c=5 before guard at c=7), preventing unarmed sprinting into melee.
+    k_c4_pre = dict(k_settled, room=22, row=0, col=3, x=106, y=55, dir="R")
+    k_c4_brk = dict(k_c4_pre, col=4, x=123)
+    k_c5_idle = dict(k_c4_pre, col=5, x=132, action=0)
+    snaps_guard = [
+        dict(snap_entry, drawn_room=22, kid=k_c4_pre, guard_full={"alive": True, "room": 22, "row": 0, "col": 7, "x": 178}),
+        dict(snap_entry, drawn_room=22, kid=k_c4_brk, guard_full={"alive": True, "room": 22, "row": 0, "col": 7, "x": 178}),
+        dict(snap_entry, drawn_room=22, kid=k_c5_idle, guard_full={"alive": True, "room": 22, "row": 0, "col": 7, "x": 178}),
+    ]
+    seen_guard_x: list[int] = []
+
+    def _track_guard() -> dict[str, Any]:
+      s = snaps_guard.pop(0) if len(snaps_guard) > 1 else snaps_guard[0]
+      seen_guard_x.append(s["kid"]["x"])
+      return s
+
+    with (
+        mock.patch.object(b, "_turn_to", return_value=snaps_guard[0]),
+        mock.patch.object(b, "_wait_chomper_safe", return_value=(snaps_guard[0], 0)),
+        mock.patch.object(b, "_snap", side_effect=_track_guard),
+        mock.patch.object(b, "_tile_at", side_effect=lambda _r, _rm, _row, c: (18, 0) if c == 4 else ((1, 0) if 0 <= c < 10 else (0, 0))),
+        mock.patch.object(b, "_step_ticks"),
+        mock.patch.object(b, "_set_key") as set_key_mock,
+        mock.patch.object(b, "_wait_true_idle", return_value=snaps_guard[-1]),
+    ):
+      g_st, g_rs, _ = b._cross_chomper_tile(22, 0, 4, "R", on_tile=False)
+    self.assertEqual((g_st, g_rs), ("ok", "crossed"))
+    self.assertIn(mock.call("LEFTSHIFT", True), set_key_mock.call_args_list)
+    self.assertNotIn(132, seen_guard_x[:-1])
+
 
 if __name__ == "__main__":
   absltest.main()

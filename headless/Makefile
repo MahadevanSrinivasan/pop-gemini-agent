@@ -14,11 +14,20 @@ HEADLESS_OBJS = $(BUILD_DIR)/headless_api.o $(BUILD_DIR)/headless_stubs.o
 
 SDL_CFLAGS := $(shell sdl2-config --cflags)
 SDL_LIBS := $(shell sdl2-config --libs)
+HAS_SDL2_IMAGE := $(shell pkg-config --exists SDL2_image 2>/dev/null && echo 1 || echo 0)
 
-CPPFLAGS = -D_GNU_SOURCE=1 -Iinclude -I$(SDLPOP_DIR)
+ifeq ($(HAS_SDL2_IMAGE),1)
+SDL_IMAGE_CPPFLAGS := -DHAVE_SDL2_IMAGE=1 $(shell pkg-config --cflags SDL2_image)
+SDL_IMAGE_LIBS := $(shell pkg-config --libs SDL2_image)
+else
+SDL_IMAGE_CPPFLAGS := -Iinclude
+SDL_IMAGE_LIBS :=
+endif
+
+CPPFLAGS = -D_GNU_SOURCE=1 $(SDL_IMAGE_CPPFLAGS) -I$(SDLPOP_DIR)
 CFLAGS = -std=c99 -O2 -fPIC -Wall $(SDL_CFLAGS)
 LDFLAGS = -shared -Wl,--wrap=SDL_Delay -Wl,--wrap=update_screen -Wl,--wrap=play_sound_from_buffer -Wl,--wrap=check_sound_playing -Wl,--wrap=start_game -Wl,--wrap=show_dialog -Wl,--wrap=showmessage
-LIBS = $(SDL_LIBS) -lm
+LIBS = $(SDL_LIBS) $(SDL_IMAGE_LIBS) -lm
 
 all: $(TARGET)
 

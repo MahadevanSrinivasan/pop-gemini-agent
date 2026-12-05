@@ -998,8 +998,21 @@ class HeadlessPiBridge:
     t2, b2 = self._tile_at(snap_c["raw"], start_room, start_row, clear_c2)
     t1, b1 = self._tile_at(snap_c["raw"], start_room, start_row, clear_c1)
     t3, _ = self._tile_at(snap_c["raw"], start_room, start_row, clear_c3)
+    guard_info = snap_c.get("guard_full", {})
+    guard_ahead = (
+        bool(guard_info.get("alive"))
+        and guard_info.get("room") == start_room
+        and guard_info.get("row") == start_row
+        and (
+            (step_dir == "R" and int(guard_info.get("col", -1)) >= ch_col)
+            or (step_dir == "L" and int(guard_info.get("col", 99)) <= ch_col)
+        )
+    )
+    # Stop at clear_c1 when a live guard is ahead on this row so the Kid does
+    # not sprint unarmed past the chomper into melee range.
     can_c2 = (
         0 <= clear_c2 < 10
+        and not guard_ahead
         and not self._is_walk_hazard(snap_c["raw"], start_room, start_row, clear_c2, t2)
         and not (
             0 <= clear_c3 < 10

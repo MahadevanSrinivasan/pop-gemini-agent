@@ -1,5 +1,5 @@
 """Simplified fog-of-war + intra-room Dijkstra + Gemini Decisions PoP agent."""
-from collections import deque; from collections.abc import Callable, Mapping, Sequence; from contextlib import nullcontext; import heapq, itertools, json, os, tempfile, time
+from collections import deque; from collections.abc import Callable, Mapping, Sequence; from contextlib import nullcontext; import heapq, inspect, itertools, json, os, tempfile, time
 from pathlib import Path; from typing import Any; from absl import app, flags, logging; from dotenv import load_dotenv
 from pop_agent.distill_features import TraceLogger, extract_candidate_features, extract_grid_tensor
 from pop_agent.local_student import LocalStudentPolicy
@@ -737,7 +737,7 @@ def _flee_and_targets(state: Mapping[str, Any], fog: SimpleFogMap | None, dist: 
   if sw: s = min(sw, key=lambda rc: dist[rc]); out["PICKUP_SWORD"] = (s, f"Standing ON sword at r={s[0]} c={s[1]}: pick up sword NOW!" if dist[s] == 0 else f"Pick up sword r={s[0]} c={s[1]}")
   hp, hpm = int(state.get("hitp_curr", 0) or 0), int(state.get("hitp_max", 0) or 0) or int(state.get("hitp_curr", 0) or 0)
   ff_now = int(state.get("is_feather_fall", 0) or 0)
-  if (pots := [(r, c) for r, c in _tiles(state, "H+F") if (r, c) in dist and ((str(state.get("grid", [])[r])[c] == "F" and not ff_now) or str(state.get("grid", [])[r])[c] == "H" or (str(state.get("grid", [])[r])[c] == "+" and (r == start[0] or (hp < hpm and r - start[0] <= 1))))]): pt = min(pots, key=lambda rc: (0 if str(state.get("grid", [])[rc[0]])[rc[1]] == "H" else (1 if str(state.get("grid", [])[rc[0]])[rc[1]] == "F" else 2), dist[rc])); out["DRINK_POTION"] = (pt, f"Drink potion r={pt[0]} c={pt[1]}")
+  if (pots := [(r, c) for r, c in _tiles(state, "H+F") if (r, c) in dist and ((str(state.get("grid", [])[r])[c] == "F" and not ff_now) or str(state.get("grid", [])[r])[c] == "H" or (str(state.get("grid", [])[r])[c] == "+" and hp < hpm and r - start[0] <= 1))]): pt = min(pots, key=lambda rc: (0 if str(state.get("grid", [])[rc[0]])[rc[1]] == "H" else (1 if str(state.get("grid", [])[rc[0]])[rc[1]] == "F" else 2), dist[rc])); out["DRINK_POTION"] = (pt, f"Drink potion r={pt[0]} c={pt[1]}")
   if state.get("have_sword") and grc is not None:
     skel = int(state.get("guard", {}).get("charid", 0) or 0) == 4
     grid_rows = state.get("grid", ())
@@ -1068,6 +1068,9 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
   bounce_rm: int | None = None
   noop_btn_pos: tuple[int, int, int] | None = None
   recent_decisions: deque[tuple[int, int, int, str]] = deque(maxlen=12)
+  no_progress_tr: list[int] = []
+  reward_params = inspect.signature(reward_fn).parameters if reward_fn is not None else {}
+  reward_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in reward_params.values())
   if start_rm > 0 and any(g.get("type") == "exit_door" and g.get("row") == st.get("kid", {}).get("row") and abs(int(g.get("col", -9)) - int(st.get("kid", {}).get("col", 9))) <= 1 and int(g.get("tile_id", 0)) in (16, 17) and int(g.get("bg", 0)) >= 40 for g in st.get("gates", ())):
     fog.ignored_exit_rooms.add(start_rm)
   _can_qs = lambda s: bool((k := s.get("kid", {})).get("alive", True)) and int(k.get("action", 0) or 0) == 0 and int(k.get("fall_y", 0) or 0) == 0 and k.get("sword") != 2 and isinstance(k.get("row"), int) and isinstance(k.get("col"), int) and 0 <= k["row"] < len(g := s.get("grid", ())) and 0 <= k["col"] < len(str(g[k["row"]])) and str(g[k["row"]])[k["col"]] not in ("_", "s", "L")
@@ -1110,6 +1113,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
     l_lnch = l_walk = pp_rm = p_rm = entered_from = None
     pp_t = 0
     tr.clear()
+    no_progress_tr.clear()
     rec_rm.clear()
     time.sleep(1.2)
     if use_quicksave and qs_saved and qs_deaths < 10:
@@ -1196,9 +1200,11 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
         if _can_qs(st):
           _qs(("room", rm), rm)
       is_new, sw_chg = (rm > 0 and rm not in vis), (p_sw is not None and sw1 != p_sw); entered_from = None if sw_chg or (bounce_rm is not None and p_rm == bounce_rm) else (p_rm if p_rm is not None and rm != p_rm else entered_from); bounce_rm = None; (vis.add(rm) if rm > 0 else None); (rec_rm.append(rm) if rm > 0 and (not rec_rm or rec_rm[-1] != rm) else None)
-      if sw_chg or is_new: tr, pp_t, pp_rm = ([rm] if rm > 0 else []), 0, None; edge_visits.clear()
+      if sw_chg or is_new: tr, no_progress_tr, pp_t, pp_rm = ([rm] if rm > 0 else []), ([rm] if rm > 0 else []), 0, None; edge_visits.clear()
       elif rm > 0 and (not tr or rm != tr[-1]):
         tr.append(rm)
+        if not no_progress_tr or rm != no_progress_tr[-1]:
+          no_progress_tr.append(rm)
         if len(tr) >= 4 and tr[-4] == tr[-2] and tr[-3] == tr[-1] and tr[-4] != tr[-3]:
           pp_t, pp_rm = 4, rm
           cycle_dirs = {d for d in _DIRS if int(st.get("room_links", {}).get(d, 0) or 0) == tr[-2]}
@@ -1215,7 +1221,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
             orig_goals = available_goals(st, fog) or orig_goals
         elif pp_rm is not None and rm != pp_rm:
           pp_t, pp_rm = 0, None
-      fog.observe(st); gsig = _gsig(st); (fog.blocked_exits.difference_update({x for x in fog.blocked_exits if x[0] == rm}), blk.clear(), blk_g.clear()) if p_g is not None and gsig != p_g and rm == p_rm else None
+      fog.observe(st); gsig = _gsig(st); (fog.blocked_exits.difference_update({x for x in fog.blocked_exits if x[0] == rm}), blk.clear(), blk_g.clear(), no_progress_tr.__imul__(0), no_progress_tr.append(rm) if rm > 0 else None) if p_g is not None and gsig != p_g and rm == p_rm else None
       for g_item in st.get("gates", ()):
         if isinstance(g_item, Mapping) and g_item.get("type") != "exit_door" and g_item.get("is_open") and rm > 0:
           g_key = (rm, int(g_item.get("row", -1)), int(g_item.get("col", -1)))
@@ -1280,6 +1286,10 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
       if pp_t > 0 and len(tr) >= 2 and rm == tr[-1]:
         pp_u = {f"GO_{d.upper()}" for d in _DIRS if int(st.get("room_links", {}).get(d, 0) or 0) == tr[-2]}
         goals = {k: v for k, v in goals.items() if k not in pp_u} or {k: v for k, v in orig_goals.items() if k not in pp_u} or goals
+      if len(goals) >= 2 and len(no_progress_tr) >= 3 and no_progress_tr[-3] == no_progress_tr[-1] and no_progress_tr[-2] != no_progress_tr[-1]:
+        pp2_out = {f"GO_{d.upper()}" for d in _DIRS if int(st.get("room_links", {}).get(d, 0) or 0) == no_progress_tr[-2]}
+        if pp2_out & set(goals):
+          goals = {k: v for k, v in goals.items() if k not in pp2_out} or goals
       if sprint_steps > 0 and any(g in goals for g in ("FIGHT_GUARD", "PICKUP_SWORD", "DRINK_POTION", "ENTER_EXIT_DOOR")):
         sprint_steps = 0
       if len(goals) >= 2:
@@ -1342,7 +1352,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
       recent_decisions.append((rm, pos[1], pos[2], goal))
       rl_cand_feats = extract_candidate_features(st, fog, goals, entered_from=entered_from, room_turns=rm_t, blocked_goals=blocked_goals_rm, recent_rooms=rec_rm) if (rl_trajectory_out is not None and used_s0 and len(goals) > 1) else {}
       pre_vis_n, pre_btns_n, pre_sw_v, pre_guards_v = len(vis), len(fog.pressed_buttons), sw1, guards
-      turn_new_room, turn_drank, turn_failed, turn_cycle = False, False, False, bool(pp_t > 0)
+      turn_new_room, turn_drank, turn_injured_healed, turn_opened_gate, turn_failed, turn_cycle = False, False, False, False, False, bool(pp_t > 0)
       (rec.set_hud(goal.replace("_", " ")) if rec is not None else None); api_calls += calls; (lats.append(lat) if calls else None); commit_rm, commit_sw, noop_streak = rm, sw1, 0
       for step_i in range(min(12, limit - motor_steps)):
         if step_i > 0:
@@ -1412,10 +1422,14 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
                   if last_pressed_btn is not None:
                     fog.record_button_gate_link(last_pressed_btn, g_key)
         guard_defeated = status == "ok:guard_defeated" or (_guard_live(st.get("guard", {})) and not _guard_live(post.get("guard", {})))
-        drank_potion = (skill == "drink_potion" and not failed) or int(post.get("hitp_curr", 0) or 0) > int(st.get("hitp_curr", 0) or 0) or int(post.get("hitp_max", 0) or 0) > int(st.get("hitp_max", 0) or 0) or int(post.get("is_feather_fall", 0) or 0) > int(st.get("is_feather_fall", 0) or 0)
+        st_hp_i, st_hpm_i, post_hp_i = int(st.get("hitp_curr", 0) or 0), int(st.get("hitp_max", 0) or 0), int(post.get("hitp_curr", 0) or 0)
+        if st_hp_i < st_hpm_i and post_hp_i > st_hp_i:
+          turn_injured_healed = True
+        drank_potion = (skill == "drink_potion" and not failed) or post_hp_i > st_hp_i or int(post.get("hitp_max", 0) or 0) > st_hpm_i or int(post.get("is_feather_fall", 0) or 0) > int(st.get("is_feather_fall", 0) or 0)
         turn_drank = turn_drank or drank_potion
         btn_now = (commit_rm, ppos[1], ppos[2])
         new_gate_opened = opened_any and btn_now not in ever_pressed_buttons
+        turn_opened_gate = turn_opened_gate or new_gate_opened
         if ppos[0] != commit_rm and ppos[0] > 0:
           links = st.get("room_links", {})
           exit_dir = goal[3:].lower() if (goal.startswith("GO_") and goal[3:].lower() in _DIRS and int(links.get(goal[3:].lower(), 0) or 0) in (0, ppos[0])) else next((d for d in _DIRS if int(links.get(d, 0) or 0) == ppos[0]), "")
@@ -1427,6 +1441,7 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           fog.record_transition(commit_rm, pos[1], goal[3:].lower(), ok=False, died=not bool(pk.get("alive", True)), entry_hazard=not bool(pk.get("alive", True)))
         if entered_new or sw1 != commit_sw or guard_defeated or drank_potion or new_gate_opened:
           edge_visits.clear()
+          no_progress_tr = [ppos[0]] if ppos[0] > 0 else []
         if goal == "PRESS_BUTTON" and on_btn and (not failed or ppos != pos):
           pg = post.get("gates", []); ex_g = [g for g in pg if g.get("type") == "exit_door"]; in_cl = any(not g.get("is_open") for g in pg if g.get("type") != "exit_door") or (bool(ex_g) and not any(g.get("is_open") for g in ex_g)); op = opened_any
           first_press = btn_now not in ever_pressed_buttons
@@ -1437,6 +1452,8 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
             noop_btn_pos = btn_now
           if not op and not in_cl and fog.exit_rooms:
             fog.button_pressed_after_exit = True
+          if op or first_press:
+            no_progress_tr = [ppos[0]] if ppos[0] > 0 else []
           if (op or first_press) and not op and not in_cl and any(r != commit_rm and (any("G" in str(info.get(ek, "")) for ek in ("left_edge_col", "right_edge_col")) or any(not o for _, _, o in info.get("non_exit_gates", ())) or any("G" in str(rw) for rw in info.get("grid", ()))) for r, info in fog.rooms.items()):
             sprint_steps = 14
           st = post; break
@@ -1449,14 +1466,22 @@ def run_episode(bridge: Any, client: Any | None = None, model: str = "gemini-dec
           if len(eg) >= 3 and all("_" not in str(eg[ri]) and "L" not in str(eg[ri]) for ri in range(lo_r, hi_r)):
             entered_from = None
             tr = [commit_rm]
+            no_progress_tr = [commit_rm]
         if not pk.get("alive", True) or ppos[0] != commit_rm or (sprint_steps > 0 and goal == "GO_DOWN" and ppos[1] > pos[1]) or sw1 != commit_sw or status == "ok:guard_defeated" or status == "stopped:unsafe_drop_aborted" or (skill == "climb_ledge" and failed) or (goal == "FIGHT_GUARD" and not _guard_live(post.get("guard", {}))) or noop_streak >= 2: break
       if rl_trajectory_out is not None:
         end_rm_now = int(st.get("drawn_room", commit_rm) or commit_rm)
         turn_died = not bool(st.get("kid", {}).get("alive", True))
         if end_rm_now > 0 and end_rm_now != commit_rm and ((len(tr) >= 2 and end_rm_now == tr[-2]) or (len(tr) >= 3 and end_rm_now == tr[-3])):
           turn_cycle = True
+        turn_zero_chg = not (turn_new_room or (len(vis) > pre_vis_n) or (len(fog.pressed_buttons) > pre_btns_n) or (sw1 > pre_sw_v) or turn_drank or (guards > pre_guards_v) or turn_opened_gate)
+        turn_immediate_revisit = bool(end_rm_now > 0 and end_rm_now != commit_rm and len(tr) >= 2 and end_rm_now == tr[-2] and turn_zero_chg)
         if reward_fn is not None:
-          step_r = float(reward_fn(new_room=turn_new_room or (len(vis) > pre_vis_n), button_pressed=len(fog.pressed_buttons) > pre_btns_n, sword_picked_up=(sw1 > pre_sw_v), potion_drunk=turn_drank, guard_defeated=(guards > pre_guards_v), cleared=clr, cycle_revisit=turn_cycle, failed_or_stalled=turn_failed, died=turn_died))
+          r_kw: dict[str, Any] = dict(new_room=turn_new_room or (len(vis) > pre_vis_n), button_pressed=len(fog.pressed_buttons) > pre_btns_n, sword_picked_up=(sw1 > pre_sw_v), potion_drunk=turn_drank, guard_defeated=(guards > pre_guards_v), cleared=clr, cycle_revisit=turn_cycle, failed_or_stalled=turn_failed, died=turn_died)
+          if reward_has_var_kw or "injured_healed" in reward_params:
+            r_kw["injured_healed"] = turn_injured_healed
+          if reward_has_var_kw or "immediate_revisit" in reward_params:
+            r_kw["immediate_revisit"] = turn_immediate_revisit
+          step_r = float(reward_fn(**r_kw))
         else:
           step_r = 0.0
         rl_trajectory_out.append({"room": commit_rm, "goal": goal, "candidate_features": rl_cand_feats, "reward": step_r, "done": bool(clr or turn_died), "cleared": bool(clr), "died": bool(turn_died)})

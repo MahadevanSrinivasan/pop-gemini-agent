@@ -1661,7 +1661,7 @@ class LocalPPOSimRunner:
         ep_temp = (
             compute_stream_temperature(self._generation)
             if self._online_rl
-            else 0.3
+            else 0.2
         )
         traj: list[dict[str, Any]] = []
 
