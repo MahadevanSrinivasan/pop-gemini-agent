@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
 import random
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from headless.eval_gate import GateResult
 from headless.headless_bridge import HeadlessPiBridge
 from headless.ppo_policy import load_policy
 from headless.ppo_rollout import ArchiveCell, RolloutRecorder, ppo_reward
@@ -33,35 +37,25 @@ class TorchRolloutRecorder(RolloutRecorder):
   ) -> None:
     """Initializes recorder wrapping a ``CausalTransformerNet``."""
     super().__init__(
-        arrays=None,  # type: ignore[arg-type]
-        feature_dim=net.feature_dim,
-        mem_dim=net.d_model,
-        rng=rng,
-        archive=archive,
-        bridge=bridge,
-        current_level=current_level,
-        capture_archive=True,
+        arrays=None, feature_dim=net.feature_dim, mem_dim=net.d_model, rng=rng,  # type: ignore[arg-type]
+        archive=archive, bridge=bridge, current_level=current_level, capture_archive=True,
     )
     self.net = net
     self.hist_tokens: list[torch.Tensor] = []
     self.init_hist_tokens: list[torch.Tensor] = []
     self._preserve_next_reset = False
 
+  def _hist_array(self) -> np.ndarray:
+    return np.stack([t.numpy() for t in self.hist_tokens], axis=0) if self.hist_tokens else np.zeros((0, self.net.d_model), dtype=np.float32)
+
   def reset_memory(self, h_init: Sequence[Any] | None = None) -> None:
     """Resets or restores sliding-window context tokens."""
     if h_init is None and self._preserve_next_reset:
       self._preserve_next_reset = False
       return
-    self.hist_tokens = [
-        torch.tensor(v, dtype=torch.float32)
-        for v in (h_init or ())[-self.net.max_context :]
-    ]
+    self.hist_tokens = [torch.tensor(v, dtype=torch.float32) for v in (h_init or ())[-self.net.max_context :]]
     self.init_hist_tokens = [t.clone() for t in self.hist_tokens]
-    self._h = (
-        np.stack([t.numpy() for t in self.hist_tokens], axis=0)
-        if self.hist_tokens
-        else np.zeros((0, self.net.d_model), dtype=np.float32)
-    )
+    self._h = self._hist_array()
     self._preserve_next_reset = bool(self.hist_tokens)
 
   def mark_restart(self) -> None:
@@ -70,42 +64,22 @@ class TorchRolloutRecorder(RolloutRecorder):
     super().mark_restart()
 
   def decide(
-      self,
-      state: Mapping[str, Any],
-      fog: Any,
-      goals: Mapping[str, str],
-      *,
-      entered_from: int | None = None,
-      room_turns: int = 0,
-      blocked_goals: Sequence[str] = (),
-      recent_rooms: Sequence[int] = (),
-      temperature: float = 0.0,
-      rng: random.Random | None = None,
+      self, state: Mapping[str, Any], fog: Any, goals: Mapping[str, str], *,
+      entered_from: int | None = None, room_turns: int = 0, blocked_goals: Sequence[str] = (),
+      recent_rooms: Sequence[int] = (), temperature: float = 0.0, rng: random.Random | None = None,
   ) -> StudentDecision:
     """Runs single-step PyTorch inference and logs decision tensors."""
     t0 = time.perf_counter()
     feats = extract_candidate_features(
-        state=state,
-        fog=fog,
-        goals=goals,
-        entered_from=entered_from,
-        room_turns=room_turns,
-        blocked_goals=blocked_goals,
-        recent_rooms=recent_rooms,
+        state=state, fog=fog, goals=goals, entered_from=entered_from,
+        room_turns=room_turns, blocked_goals=blocked_goals, recent_rooms=recent_rooms,
     )
     keys = list(feats.keys())
     x_np = np.asarray([feats[g] for g in keys], dtype=np.float32)
     self._last_fog = fog
-    self._h = (
-        np.stack([t.numpy() for t in self.hist_tokens], axis=0)
-        if self.hist_tokens
-        else np.zeros((0, self.net.d_model), dtype=np.float32)
-    )
+    self._h = self._hist_array()
     self._maybe_archive_cell(state, fog, self._h)
-
-    logits_t, val_t, tok = self.net.forward_step_single(
-        torch.from_numpy(x_np), self.hist_tokens
-    )
+    logits_t, val_t, tok = self.net.forward_step_single(torch.from_numpy(x_np), self.hist_tokens)
     self.hist_tokens = (self.hist_tokens + [tok])[-self.net.max_context :]
     log_pi = F.log_softmax(logits_t, dim=0).numpy()
     pi = np.exp(log_pi)
@@ -118,23 +92,13 @@ class TorchRolloutRecorder(RolloutRecorder):
     else:
       act_idx = int(np.argmax(pi))
 
-    self.records.append(
-        SimpleNamespace(  # type: ignore[arg-type]
-            x=x_np,
-            action_idx=act_idx,
-            old_logp=float(log_pi[act_idx]),
-            value=float(val_t.item()),
-            reward=0.0,
-            n_sub=1,
-            done=False,
-            restarted_before=self._pending_restart,
-            h_prev=None,
-        )
-    )
+    self.records.append(SimpleNamespace(  # type: ignore[arg-type]
+        x=x_np, action_idx=act_idx, old_logp=float(log_pi[act_idx]), value=float(val_t.item()),
+        reward=0.0, n_sub=1, done=False, restarted_before=self._pending_restart, h_prev=None,
+    ))
     self._pending_restart = False
     return StudentDecision(
-        goal=keys[act_idx],
-        confidence=float(pi[act_idx]),
+        goal=keys[act_idx], confidence=float(pi[act_idx]),
         margin=float(ranked[0] - (ranked[1] if len(ranked) > 1 else 0.0)),
         probs={g: float(pi[i]) for i, g in enumerate(keys)},
         latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -166,16 +130,10 @@ def collect_bc_episodes(
           teacher.reset_memory()
           traj: list[dict[str, Any]] = []
           summary = simple_agent.run_episode(
-              bridge,
-              client=None,
-              max_steps=max_steps,
-              use_quicksave=False,
-              student_policy=teacher,
-              student_margin=0.0,
-              student_temperature=temp,
+              bridge, client=None, max_steps=max_steps, use_quicksave=False,
+              student_policy=teacher, student_margin=0.0, student_temperature=temp,
               student_rng=random.Random(seed + lvl * 131 + t_idx * 17 + try_i),
-              rl_trajectory_out=traj,
-              reward_fn=ppo_reward,
+              rl_trajectory_out=traj, reward_fn=ppo_reward,
           )
           if not summary.get("cleared"):
             continue
@@ -251,6 +209,9 @@ def ppo_update_epoch(
     grad_clip: float,
     rng: random.Random,
     minibatch_segs: int = 6,
+    ref_net: Any | None = None,
+    kl_anchor_coef: float = 0.0,
+    focus_levels: frozenset[int] = frozenset(),
 ) -> bool:
   """Executes one minibatched PPO-Clip epoch; returns True if KL triggered stop."""
   from absl import logging
@@ -265,30 +226,59 @@ def ppo_update_epoch(
     kl_sum = 0.0
     for sg in mb:
       steps = sg["steps"]
-      logits_l, vals = net.forward_episode_segment(
-          [torch.from_numpy(st["x"]) for st in steps], sg["hist_prefix"]
-      )
-      pg_l, ent_l = [], []
-      for l_t, st in zip(logits_l, steps):
+      x_tensors = [torch.from_numpy(st["x"]) for st in steps]
+      logits_l, vals = net.forward_episode_segment(x_tensors, sg["hist_prefix"])
+      ref_logits_l = None
+      if ref_net is not None and kl_anchor_coef > 0.0:
+        with torch.no_grad():
+          ref_logits_l, _ = ref_net.forward_episode_segment(x_tensors, sg["hist_prefix"])
+      pg_l, ent_l, kl_ref_l = [], [], []
+      for idx, (l_t, st) in enumerate(zip(logits_l, steps)):
         logp = F.log_softmax(l_t, dim=0)
         log_ratio = logp[st["action_idx"]] - st["old_logp"]
         ratio = torch.exp(log_ratio)
         kl_sum += float(((ratio - 1.0) - log_ratio).detach().item())
         adv = st["advantage"]
-        s1 = ratio * adv
-        s2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        pg_l.append(-torch.min(s1, s2))
+        pg_l.append(-torch.min(ratio * adv, torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv))
         ent_l.append(-(logp.exp() * logp).sum())
+        if ref_logits_l is not None:
+          ref_logp = F.log_softmax(ref_logits_l[idx], dim=0)
+          kl_ref_l.append((ref_logp.exp() * (ref_logp - logp)).sum())
       rets_t = torch.tensor([st["return"] for st in steps], dtype=torch.float32)
-      seg_loss = (
-          torch.stack(pg_l).sum()
-          + vf_coef * 0.5 * F.mse_loss(vals, rets_t, reduction="sum")
-          - ent_coef * torch.stack(ent_l).sum()
-      ) / float(total_steps)
-      seg_loss.backward()
+      loss_sum = torch.stack(pg_l).sum() + vf_coef * 0.5 * F.mse_loss(vals, rets_t, reduction="sum") - ent_coef * torch.stack(ent_l).sum()
+      if kl_ref_l:
+        lvl_kl = (0.25 if sg.get("level") in focus_levels else 1.0) * kl_anchor_coef
+        loss_sum = loss_sum + lvl_kl * torch.stack(kl_ref_l).sum()
+      (loss_sum / float(total_steps)).backward()
     torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
     opt.step()
     if kl_sum / float(total_steps) > 0.05:
       logging.info("PPO early-stop epoch (approx_kl=%.4f)", kl_sum / float(total_steps))
       return True
   return False
+
+
+def evaluate_gate_subprocess(
+    model_path: str,
+    levels: Sequence[int],
+    *,
+    episodes_per_level: int,
+    max_steps: int,
+    temperature: float,
+    seed: int,
+    min_level_clear_rate: float,
+) -> GateResult:
+  """Runs ``headless/eval_gate.py`` in a fresh subprocess for exact seed parity."""
+  cmd = [
+      sys.executable, "headless/eval_gate.py", f"--model_path={model_path}",
+      f"--levels={','.join(str(l) for l in levels)}", f"--episodes_per_level={episodes_per_level}",
+      f"--max_steps={max_steps}", f"--temperature={temperature}", f"--seed={seed}",
+      f"--min_level_clear_rate={min_level_clear_rate}",
+  ]
+  proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+  raw = json.loads(proc.stdout[proc.stdout.find("{") :])
+  return GateResult(
+      passed=bool(raw["passed"]), per_level={int(k): v for k, v in raw["per_level"].items()},
+      overall_clear_rate=float(raw["overall_clear_rate"]), avg_deaths=float(raw["avg_deaths"]),
+      avg_steps=float(raw["avg_steps"]), elapsed_s=float(raw["elapsed_s"]), reason=str(raw["reason"]),
+  )
